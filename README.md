@@ -1,7 +1,7 @@
 # NemoChonk 95B on a RTX 4000 + Tesla M10
 
 Running **Mistral 5 Nano - NemoChonk 95B-A7B** (95.2B total, 6.7B active, MXFP4
-experts) on a Quadro **RTX 4000 (8 GB, sm_75)** with four **Tesla M10** dies
+experts) on a Quadro **RTX 4000 (8 GB, sm_75)** with a single **Tesla M10** which has four dies
 (4 x 8 GB, GM107, sm_50) and 92 GB of system RAM, using the
 [Strata](https://github.com/Niko1221/Strata) native engine.
 
