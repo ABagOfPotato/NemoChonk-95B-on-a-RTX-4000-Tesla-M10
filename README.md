@@ -1,4 +1,4 @@
-# NemoChonk 95B on a RTX 4000 + Tesla M10
+﻿# NemoChonk 95B on a RTX 4000 + Tesla M10
 
 Running **Mistral 5 Nano - NemoChonk 95B-A7B** (95.2B total, 6.7B active, MXFP4
 experts) on a Quadro **RTX 4000 (8 GB, sm_75)** with a single **Tesla M10** which has four dies
@@ -27,7 +27,7 @@ context fits in host memory with a 32 MiB VRAM window per layer
 Benchmark: prefill 512 / 2048 tokens and 128-token decode, 2 reps each,
 medians, tok/s.  Same model, same engine build, same box.
 
-![Speed comparison](images/bench.svg)
+![Speed comparison](images/bench.png)
 
 | Configuration | pp512 | pp2048 | tg128 |
 |---|---:|---:|---:|
@@ -65,3 +65,4 @@ The engine is [Strata](https://github.com/Niko1221/Strata) by Niko1221 and
 contributors (MIT).  This repository contains patches against upstream
 `v0.2.35` plus configuration and tooling; the model is Mistral 5 Nano
 NemoChonk by Mistral AI, quantized by Unsloth.
+
