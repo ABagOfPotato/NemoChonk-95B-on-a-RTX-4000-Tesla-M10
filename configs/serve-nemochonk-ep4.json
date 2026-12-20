@@ -1,0 +1,39 @@
+{
+  "exe": "/mnt/nvme/tesla-m10-llm/build-ep4/strata-nemochonk-ep4",
+  "arch": "nemochonk",
+  "cwd": "/mnt/nvme/tesla-m10-llm",
+  "log": "/mnt/nvme/tesla-m10-llm/logs/strata-nemochonk-ep4.log",
+  "tokenizer": "/mnt/nvme/models/nemochonk-nano-95b/tokenizer-serve",
+  "model_name": "nemochonk-compact",
+  "backend": "cuda",
+  "env": {
+    "LD_LIBRARY_PATH": "/home/owner/maxwell-stack/cuda-12.6/lib64",
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "CUDA_VISIBLE_DEVICES": "GPU-a6d78529-caaf-75c5-fea3-83428bcdeacd,GPU-1cabdd5e-d0cc-e748-fd61-af5eaf48562d,GPU-682f1cc7-6b24-4cb7-75eb-1234c2abc0dd,GPU-995cacdf-6936-9777-4ac2-251dc2b0d0ea,GPU-46d71773-76cb-5926-6295-86c69be8d158",
+    "STRATA_NC_PIN_HOST_ARENA": "1"
+  },
+  "args": [
+    "--model",
+    "/mnt/nvme/models/nemochonk-nano-95b/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+    "--ctx",
+    "131072",
+    "--gpus",
+    "1",
+    "--peer-device",
+    "1,2,3,4",
+    "--peer-direct",
+    "1",
+    "--vram-experts-gb",
+    "-1",
+    "--kv",
+    "q8_0",
+    "--mtp",
+    "1",
+    "--mtp-gguf",
+    "/mnt/nvme/models/nemochonk-nano-95b/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+    "--mtp-depth",
+    "2",
+    "--cpu-threads",
+    "12"
+  ]
+}
