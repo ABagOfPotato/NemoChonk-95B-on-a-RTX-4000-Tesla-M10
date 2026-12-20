@@ -27,6 +27,8 @@ context fits in host memory with a 32 MiB VRAM window per layer
 Benchmark: prefill 512 / 2048 tokens and 128-token decode, 2 reps each,
 medians, tok/s.  Same model, same engine build, same box.
 
+![Speed comparison](images/bench.svg)
+
 | Configuration | pp512 | pp2048 | tg128 |
 |---|---:|---:|---:|
 | RTX 4000 alone | 104.1 | 104.1 | 21.7 |
