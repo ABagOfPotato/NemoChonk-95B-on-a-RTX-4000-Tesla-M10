@@ -59,10 +59,16 @@ docs/PEER-FARM-PLAN.md         design notes: N-way peer farm, width split, host 
 
 See [BUILD.md](BUILD.md) for build and run instructions.
 
+## References
+
+- [Strata](https://github.com/Niko1221/Strata) - the native engine this project patches (upstream `v0.2.35`)
+- [RubenTorney/Strata, `feat/nemochonk-nano-95b`](https://github.com/RubenTorney/Strata/tree/feat/nemochonk-nano-95b) - reference NemoChonk implementation studied for the engine's behaviour
+- [Mistral 5 Nano NemoChonk 95B-A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) - the model (Mistral AI)
+- [NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) - the `UD-Q4_K_XL` weights and MTP head we run (Unsloth)
+
 ## Credits
 
-The engine is [Strata](https://github.com/Niko1221/Strata) by Niko1221 and
-contributors (MIT).  This repository contains patches against upstream
-`v0.2.35` plus configuration and tooling; the model is Mistral 5 Nano
-NemoChonk by Mistral AI, quantized by Unsloth.
+The engine is Strata by Niko1221 and contributors (MIT).  This repository
+contains patches against upstream `v0.2.35` plus configuration and tooling; the
+model is Mistral 5 Nano NemoChonk by Mistral AI, quantized by Unsloth.
 
