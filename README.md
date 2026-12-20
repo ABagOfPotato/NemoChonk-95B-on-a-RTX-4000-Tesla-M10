@@ -12,12 +12,16 @@ model's DSA KV is small (8 sparse-attention layers, one KV head), so a 256K
 context fits in host memory with a 32 MiB VRAM window per layer
 (`--kv-host 1`).
 
+Pixtral vision runs on the CPU from a quantized mmproj projector (Q8_0), so it
+takes no VRAM from the expert farm.
+
 ## Hardware
 
 | Part | Spec |
 |---|---|
 | Primary GPU | Quadro RTX 4000, 8 GB, sm_75 |
 | Expert GPUs | 4 x Tesla M10 dies, 8 GB each, GM107, sm_50 |
+| Extra expert GPU | Quadro K2200, 4 GB, GM107, sm_50 (capped at 37 W) |
 | CPU | Xeon E5-2680 v3 (12 cores / 24 threads) |
 | RAM | 92 GB |
 | Model | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` `UD-Q4_K_XL` (53.4 GB) + MTP `Q8_0` |
@@ -33,12 +37,15 @@ medians, tok/s.  Same model, same engine build, same box.
 |---|---:|---:|---:|
 | RTX 4000 alone | 104.1 | 104.1 | 21.7 |
 | 4 x M10 + RTX 4000, 128K context | 179.4 | 192.0 | **51.1** |
-| 4 x M10 + RTX 4000, 256K context (host KV) | **186.9** | **198.5** | 49.2 |
+| 4 x M10 + RTX 4000, 256K context (host KV) | 186.9 | 198.5 | 49.2 |
+| 4 x M10 + K2200 + RTX 4000, 128K context | **194.1** | **235.1** | **53.2** |
 
 **Improvement over the RTX 4000 alone**: about **2.4x** decode throughput and
-**1.7-1.9x** prefill, with 96-97% of expert lookups served from VRAM and the
-host expert arena down to ~15 GiB.  The 256K host-KV mode costs ~4% decode and
-no prefill speed at these prompt lengths, for double the context.
+**1.8-2.3x** prefill, with 96-97% of expert lookups served from VRAM and the
+host expert arena down to ~15 GiB.  The best configuration (extra K2200 expert
+GPU, EP-5) reaches 194.1 / 235.1 tok/s prefill and 53.2 tok/s decode, versus
+104.1 / 104.1 / 21.7 for the RTX 4000 alone.  The 256K host-KV mode costs ~4%
+decode and no prefill speed at these prompt lengths, for double the context.
 
 For reference, splitting the same model over the 4 M10 dies alone (pipeline
 across the dies, no RTX) gives only ~31 tok/s prefill and ~8.9 tok/s decode -
