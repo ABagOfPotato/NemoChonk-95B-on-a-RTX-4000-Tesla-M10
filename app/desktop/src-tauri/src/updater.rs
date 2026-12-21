@@ -1,0 +1,927 @@
+//! The shell's half of the app update: Tauri's signed updater behind a loopback bridge for the App Host.
+//!
+//! The UI is served by the App Host, so it cannot call Tauri's updater plugin; and the host is Node, which has no updater.
+//! The shell therefore opens one loopback listener, protected by a random token it hands only to the host it started
+//! (`STRATA_SHELL_BRIDGE`, `STRATA_SHELL_TOKEN`), and the host's `app-updater.mjs` talks to it:
+//!
+//!   GET  /app-update/check    -> { available, version, current, notes }   (signature-verified metadata from the feed)
+//!   POST /app-update/install  -> starts download + install in the background
+//!   GET  /app-update/status   -> { state: idle|downloading|installing|done|error, downloaded, total, version, error }
+//!
+//! The update itself is Tauri's: it downloads the installer, checks its minisign signature against the public key in
+//! `tauri.conf.json` (`plugins.updater.pubkey`, the owner's separate updater key) and installs. A check or an install happens
+//! only when the user presses "Check for updates" / "Update Strata"; nothing here runs on start, and nothing here touches
+//! engines or models (those are Control's component updater: `strata update`).
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use tauri::AppHandle;
+use tauri_plugin_updater::UpdaterExt;
+
+/// Where an endpoint other than the one in `tauri.conf.json` may come from: a local test feed. Only loopback or https.
+const ENDPOINT_ENV: &str = "STRATA_UPDATE_APP_ENDPOINT";
+
+/// Environment variables that point Strata Desktop at a custom profile/storage layout (e.g. a user launcher script).
+const CUSTOM_PROFILE_ENVS: [&str; 6] = [
+    "STRATA_DESKTOP_DATA_DIR",
+    "STRATA_HOME",
+    "STRATA_MODELS_DIR",
+    "STRATA_WORKSPACE",
+    "STRATA_INSTALL_DIR",
+    "STRATA_DATA_DIR",
+];
+
+/// Strip Windows verbatim prefix (`\\?\`) and surrounding quotes from a path string.
+fn strip_win_prefix(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Normalize a Windows directory path for case-insensitive equality comparison (Issue #6573).
+pub(crate) fn normalize_install_dir(raw: &str) -> String {
+    let clean = strip_win_prefix(raw).replace('/', "\\");
+    let trimmed = clean.trim_end_matches('\\');
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("{}\\", trimmed.to_ascii_lowercase())
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// True when `running` and `registered` are both known and point to different folders.
+pub(crate) fn install_path_mismatch(running: Option<&Path>, registered: Option<&Path>) -> bool {
+    match (running, registered) {
+        (Some(a), Some(b)) => {
+            let na = normalize_install_dir(&a.to_string_lossy());
+            let nb = normalize_install_dir(&b.to_string_lossy());
+            !na.is_empty() && !nb.is_empty() && na != nb
+        }
+        _ => false,
+    }
+}
+
+/// Return active custom profile override environment variable names (non-empty) on this process.
+pub(crate) fn custom_profile_env_vars() -> Vec<String> {
+    CUSTOM_PROFILE_ENVS
+        .iter()
+        .filter(|k| std::env::var_os(k).map(|v| !v.is_empty()).unwrap_or(false))
+        .map(|k| (*k).to_string())
+        .collect()
+}
+
+/// Validate that a directory is a safe, real target for NSIS `/D=<dir>` (absolute, no quotes/newlines, not inside temp or `%LOCALAPPDATA%\Strata`).
+pub(crate) fn safe_installer_target_dir(dir: &Path, temp_dir: Option<&Path>, local_app_data: Option<&Path>) -> Option<String> {
+    let clean = strip_win_prefix(&dir.to_string_lossy());
+    let clean = clean.trim_end_matches(['\\', '/']).to_string();
+    if clean.is_empty() || clean.contains('"') || clean.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    // (no indexing: this runs on the update path, where a panic would abort the app)
+    let looks_abs = clean.starts_with(r"\\") || matches!(clean.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) || dir.is_absolute();
+    if !looks_abs {
+        return None;
+    }
+    let norm = normalize_install_dir(&clean);
+    if let Some(tmp) = temp_dir {
+        let tn = normalize_install_dir(&tmp.to_string_lossy());
+        if !tn.is_empty() && (norm == tn || norm.starts_with(&format!("{tn}\\"))) {
+            return None;
+        }
+    }
+    if let Some(lad) = local_app_data {
+        let data_dir = normalize_install_dir(&lad.join("Strata").to_string_lossy());
+        if !data_dir.is_empty() && norm == data_dir {
+            return None;
+        }
+    }
+    Some(clean)
+}
+
+/// Build the NSIS updater arguments: `/P /R /UPDATE`, plus an optional unquoted `/D=<dir>` (must be the final NSIS argument).
+pub(crate) fn installer_cli_args(target_dir: Option<&Path>, temp_dir: Option<&Path>, local_app_data: Option<&Path>) -> (Vec<&'static str>, Option<String>) {
+    let base = vec!["/P", "/R", "/UPDATE"];
+    let d_arg = target_dir
+        .and_then(|d| safe_installer_target_dir(d, temp_dir, local_app_data))
+        .map(|clean| format!("/D={clean}"));
+    (base, d_arg)
+}
+
+/// Directory containing the currently running desktop executable.
+fn running_install_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let parent = exe.parent()?;
+    Some(PathBuf::from(strip_win_prefix(&parent.to_string_lossy())))
+}
+
+/// Windows: read the registered install folder from HKCU (`Software\Strata\Strata` or `Uninstall\Strata\InstallLocation`).
+#[cfg(windows)]
+fn registered_install_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut u16,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    fn read_hkcu_str(subkey: &str, value_name: Option<&str>) -> Option<String> {
+        let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let sk = wide(subkey);
+        let vn = value_name.map(wide);
+        let vn_ptr = vn.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+        let mut bytes: u32 = 0;
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let rc = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn_ptr, flags, std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes) };
+        if rc != 0 || bytes < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let rc2 = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn_ptr, flags, std::ptr::null_mut(), buf.as_mut_ptr(), &mut bytes) };
+        if rc2 != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = OsString::from_wide(&buf[..len]).to_string_lossy().trim().trim_matches('"').to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    read_hkcu_str(r"Software\Strata\Strata", None)
+        .or_else(|| read_hkcu_str(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Strata", Some("InstallLocation")))
+        .map(|s| PathBuf::from(strip_win_prefix(&s)))
+}
+
+#[cfg(not(windows))]
+fn registered_install_dir() -> Option<PathBuf> {
+    None
+}
+
+fn install_location_fields() -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    let running = running_install_dir();
+    let registered = registered_install_dir();
+    let mismatch = install_path_mismatch(running.as_deref(), registered.as_deref());
+    if let Some(ref r) = running {
+        map.insert("installDir".into(), serde_json::json!(r.to_string_lossy()));
+    }
+    if let Some(ref reg) = registered {
+        map.insert("registeredInstallDir".into(), serde_json::json!(reg.to_string_lossy()));
+    }
+    map.insert("installPathMismatch".into(), serde_json::json!(mismatch));
+    let custom_env = custom_profile_env_vars();
+    if !custom_env.is_empty() {
+        map.insert("customProfileEnv".into(), serde_json::json!(custom_env));
+    }
+    map
+}
+
+#[derive(Clone, Default)]
+struct Progress {
+    state: &'static str,
+    downloaded: u64,
+    total: u64,
+    version: Option<String>,
+    error: Option<String>,
+}
+
+struct StagedUpdate {
+    update: tauri_plugin_updater::Update,
+    bytes: Vec<u8>,
+}
+
+impl Progress {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "state": if self.state.is_empty() { "idle" } else { self.state },
+            "downloaded": self.downloaded, "total": self.total, "version": self.version, "error": self.error,
+        })
+    }
+}
+
+/// What the host needs to find the bridge.
+pub struct Bridge {
+    pub url: String,
+    pub token: String,
+}
+
+fn endpoint_override() -> Option<String> {
+    let url = std::env::var(ENDPOINT_ENV).ok()?;
+    if url.starts_with("https://") || url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+fn updater_for(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    match endpoint_override() {
+        Some(url) => {
+            let url: tauri::Url = url.parse().map_err(|e| format!("bad update endpoint: {e}"))?;
+            app.updater_builder().endpoints(vec![url]).map_err(|e| e.to_string())?.build().map_err(|e| e.to_string())
+        }
+        None => app.updater().map_err(|e| e.to_string()),
+    }
+}
+
+async fn check(app: &AppHandle) -> Result<serde_json::Value, String> {
+    let updater = updater_for(app)?;
+    let mut out = match updater.check().await.map_err(|e| e.to_string())? {
+        Some(update) => serde_json::json!({
+            "available": true, "version": update.version, "current": update.current_version, "notes": update.body,
+        }),
+        None => serde_json::json!({ "available": false, "current": app.package_info().version.to_string() }),
+    };
+    if let Some(obj) = out.as_object_mut() {
+        obj.extend(install_location_fields());
+    }
+    Ok(out)
+}
+
+async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Result<StagedUpdate, String> {
+    let updater = updater_for(app)?;
+    let update = match updater.check().await.map_err(|e| e.to_string())? {
+        Some(update) => update,
+        None => return Err("There is no newer version of the Strata app.".into()),
+    };
+    {
+        let mut p = progress.lock().unwrap();
+        *p = Progress { state: "downloading", version: Some(update.version.clone()), ..Default::default() };
+    }
+    let on_chunk = {
+        let progress = progress.clone();
+        move |chunk: usize, total: Option<u64>| {
+            let mut p = progress.lock().unwrap();
+            p.downloaded += chunk as u64;
+            p.total = total.unwrap_or(p.total);
+        }
+    };
+    let bytes = update.download(on_chunk, || {}).await.map_err(|e| e.to_string())?;
+    Ok(StagedUpdate { update, bytes })
+}
+
+/// The progress state, also when another thread panicked while holding it (a poisoned lock must not take the update path down with it).
+fn lock_progress(progress: &Arc<Mutex<Progress>>) -> std::sync::MutexGuard<'_, Progress> {
+    progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<Mutex<Progress>>) {
+    let fail = |message: String| {
+        let mut p = lock_progress(&progress);
+        p.state = "error";
+        p.error = Some(message);
+    };
+    lock_progress(&progress).state = "installing";
+    update_log(&format!("the verified installer for {} is in memory ({} bytes); stopping the App Host first", staged_update.update.version, staged_update.bytes.len()));
+    #[cfg(windows)]
+    {
+        // Stop the App Host and Control Python tree before starting NSIS so DLLs/_bz2.pyd are unlocked (#7396).
+        let app_stop = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || crate::stop_host(&app_stop)).await;
+        update_log("the App Host is stopped; starting the installer");
+    }
+    // Tauri checked the installer's minisign signature during `update.download`. On Windows this app lives in a kill-on-close
+    // Job Object, so `launch_installer` starts NSIS outside the job before exiting; elsewhere `update.install` replaces in place.
+    // The release profile is panic = "abort": a panic here would end the whole app with the host already stopped, and catch_unwind cannot stop that. So nothing on this
+    // path may panic: launch_installer and what it calls (path and argument handling, the log, the progress lock) return a reason as a Result instead.
+    match launch_installer(&staged_update.update.version, &staged_update.bytes) {
+        Ok(()) => {
+            update_log("the installer started; closing Strata for it");
+            lock_progress(&progress).state = "done";
+            app.exit(0);
+        }
+        Err(first) => install_fallback(&app, &staged_update, &progress, first, &fail),
+    }
+}
+
+/// One line in the run log for a step of the app update, so a failure always leaves the step it reached (#10194: the log had only the line of a refused start).
+fn update_log(text: &str) {
+    if let Some(log) = crate::desktoplog::run_log() {
+        log.line("shell", &format!("app update: {text}"));
+    }
+}
+
+/// Windows: the installer could not be started, and the App Host was stopped above, so the window in front of the person has nothing behind it any more.
+/// The plugin's own install is not tried here: it starts the installer inside this app's job and exits, which ends the installer half way through its files.
+/// The reason goes into the run log and the state, and the app starts again (a new host), so the person has a working Strata and the host can say that the update
+/// did not finish (its saved job names the version it started from).
+#[cfg(windows)]
+fn install_fallback(app: &AppHandle, staged: &StagedUpdate, _progress: &Arc<Mutex<Progress>>, first: String, fail: &dyn Fn(String)) {
+    if let Some(log) = crate::desktoplog::run_log() {
+        log.line("shell", &format!("app update: {first}; starting Strata again"));
+    }
+    // The app starts again and its host is a new process: the reason would be gone. It is left in a small file the new host reads (#10194), so the update
+    // job says why the installer did not start instead of only that the old version came back.
+    let from = app.package_info().version.to_string();
+    let _ = write_failure_record(&crate::desktoplog::data_dir(), &from, &staged.update.version, &first);
+    fail(first);
+    app.restart();
+}
+
+/// Elsewhere the host is still running: the plugin's own install replaces the app in place and restarts it; a failure is the job's error.
+#[cfg(not(windows))]
+fn install_fallback(app: &AppHandle, staged: &StagedUpdate, progress: &Arc<Mutex<Progress>>, first: String, fail: &dyn Fn(String)) {
+    match staged.update.install(&staged.bytes) {
+        Ok(()) => {
+            progress.lock().unwrap().state = "done";
+            app.restart();
+        }
+        Err(e) => fail(format!("{first}; {e}")),
+    }
+}
+
+/// How long the download may go without receiving a single byte before it is ended. `update.download` has no timeout of its own: a connection that
+/// stalls (a proxy that holds it open, a link that dropped) kept the state at "downloading" for good, and every later press of Update got
+/// "An app update is already running." until the app was restarted.
+const DOWNLOAD_STALL: Duration = Duration::from_secs(120);
+const STALL_POLL: Duration = Duration::from_secs(5);
+
+/// Record `downloaded` and say whether it has stood still for `limit`. `seen` holds the last count and when it last changed.
+pub(crate) fn download_stalled(seen: &mut (u64, std::time::Instant), downloaded: u64, now: std::time::Instant, limit: Duration) -> bool {
+    if downloaded != seen.0 {
+        *seen = (downloaded, now);
+        return false;
+    }
+    now.saturating_duration_since(seen.1) >= limit
+}
+
+/// Run the download task and end it when it stalls: the state becomes "error" with a sentence the person can act on.
+fn spawn_watched<F>(progress: &Arc<Mutex<Progress>>, task: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let handle = tauri::async_runtime::spawn(task);
+    let progress = progress.clone();
+    std::thread::spawn(move || {
+        let mut seen = (0u64, std::time::Instant::now());
+        loop {
+            std::thread::sleep(STALL_POLL);
+            let mut p = progress.lock().unwrap();
+            if p.state != "downloading" {
+                return;
+            }
+            if download_stalled(&mut seen, p.downloaded, std::time::Instant::now(), DOWNLOAD_STALL) {
+                handle.abort();
+                p.state = "error";
+                p.error = Some("The app update stopped downloading (no data for two minutes). Check the connection and press Update again.".into());
+                return;
+            }
+        }
+    });
+}
+
+async fn download_only(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mutex<Option<StagedUpdate>>>) {
+    match stage_download(&app, &progress).await {
+        Ok(ready) => {
+            *staged.lock().unwrap() = Some(ready);
+            progress.lock().unwrap().state = "staged";
+        }
+        Err(message) => {
+            let mut p = progress.lock().unwrap();
+            p.state = "error";
+            p.error = Some(message);
+        }
+    }
+}
+
+async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mutex<Option<StagedUpdate>>>) {
+    let existing = staged.lock().unwrap().take();
+    let ready = match existing {
+        Some(s) => s,
+        None => match stage_download(&app, &progress).await {
+            Ok(s) => s,
+            Err(message) => {
+                let mut p = progress.lock().unwrap();
+                p.state = "error";
+                p.error = Some(message);
+                return;
+            }
+        },
+    };
+    apply_bytes(app, ready, progress).await;
+}
+
+/// The thread's error mode while a process is created: SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, so Windows returns an error for a file it cannot start
+/// instead of putting up a message box and waiting for it to be closed. The previous mode comes back when the guard is dropped.
+#[cfg(windows)]
+mod errormode {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadErrorMode(new_mode: u32, old_mode: *mut u32) -> i32;
+    }
+    pub struct Guard(Option<u32>);
+    pub fn quiet() -> Guard {
+        let mut old = 0u32;
+        let ok = unsafe { SetThreadErrorMode(0x0001 | 0x8000, &mut old) };
+        Guard(if ok != 0 { Some(old) } else { None })
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(old) = self.0 {
+                let mut ignored = 0u32;
+                unsafe { SetThreadErrorMode(old, &mut ignored) };
+            }
+        }
+    }
+}
+
+/// Windows: write the verified installer to a temp folder and start it detached and outside the app's Job Object.
+/// Passes `/D=<running_install_dir>` as the final unquoted NSIS argument (#6573) so a manually relocated installation
+/// updates in place and refreshes Windows's registered install path instead of updating a stale old folder.
+#[cfg(windows)]
+fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let temp = std::env::temp_dir();
+    let dir = temp.join(format!("strata-app-update-{version}"));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not make the folder for the installer ({}): {}", dir.display(), plain_os_reason(&e)))?;
+    // A new file name for every try: an installer.exe that an earlier try left running (or that a scanner still holds) cannot be written again,
+    // and the second press of Update then failed at once with "being used by another process" while the host was already stopped.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let installer = dir.join(format!("installer-{stamp}.exe"));
+    std::fs::write(&installer, bytes).map_err(|e| format!("could not save the installer ({}): {}", installer.display(), plain_os_reason(&e)))?;
+    let running = running_install_dir();
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let (base_args, d_arg) = installer_cli_args(running.as_deref(), Some(&temp), local_app_data.as_deref());
+    let start = |flags: u32| {
+        let mut cmd = std::process::Command::new(&installer);
+        cmd.args(&base_args);
+        if let Some(d) = &d_arg {
+            // NSIS requires `/D=...` to be the final unquoted argument even when the path contains spaces.
+            cmd.raw_arg(d);
+        }
+        update_log(&format!("creating the installer process (flags {flags:#x}, arguments {:?}{})", base_args, d_arg.as_deref().map(|d| format!(" {d}")).unwrap_or_default()));
+        // Without this, Windows shows its own "not compatible" / "bad image" box for a file it cannot start and CreateProcess waits for a click (a person on a desktop
+        // saw that box before any word of ours; a session with no desktop waited for ever, found on the clean-PC test, #10194). With it the error comes back at once.
+        let started = {
+            let _quiet = errormode::quiet();
+            cmd.creation_flags(flags).spawn()
+        };
+        update_log(&format!("the process call returned: {}", match &started { Ok(child) => format!("started, pid {}", child.id()), Err(e) => format!("error {e}") }));
+        started.map(|_| ())
+    };
+    update_log(&format!("saved the installer to {} ({} bytes); starting it outside the app", installer.display(), bytes.len()));
+    match start(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            update_log(&format!("the first start was refused: {}", plain_os_reason(&first)));
+            // A job around this app that does not allow breakaway (a launcher, a scheduled task) refuses the flag. The installer then starts inside
+            // this app's own job, and the job is told not to end it when the app exits (the installer must outlive the app, or it is cut off half way).
+            if !crate::disarm_app_job() {
+                return Err(format!("could not start the installer: {}", plain_os_reason(&first)));
+            }
+            start(DETACHED_PROCESS).map_err(|second| {
+                if first.raw_os_error().is_some() && first.raw_os_error() == second.raw_os_error() {
+                    format!("could not start the installer: {}", plain_os_reason(&second))     // the same refusal twice (a policy, not the job): said once
+                } else {
+                    format!("could not start the installer outside the app: {}; and without leaving the job: {}", plain_os_reason(&first), plain_os_reason(&second))
+                }
+            })
+        }
+    }
+}
+
+/// Elsewhere the plugin's own install is used (the installer replaces the app in place).
+#[cfg(not(windows))]
+fn launch_installer(_version: &str, _bytes: &[u8]) -> Result<(), String> {
+    Err("not Windows".into())
+}
+
+fn respond(stream: &mut TcpStream, status: &str, body: &serde_json::Value) {
+    let text = body.to_string();
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+            text.len()
+        )
+        .as_bytes(),
+    );
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The loopback bridge is served on its own thread. Window construction is an
+/// OS UI operation, so wait for Tauri's main thread to finish it before
+/// answering the host. In particular, WebView2 and macOS reject window work
+/// from this listener thread.
+fn open_helper_window_on_main_thread(app: &AppHandle, host_port: u16, session: &str, helper: &str, name: &str) -> Result<(), String> {
+    let (sent, received) = mpsc::sync_channel(1);
+    let app_for_main = app.clone();
+    let session = session.to_owned();
+    let helper = helper.to_owned();
+    let name = name.to_owned();
+    app.run_on_main_thread(move || {
+        let result = crate::open_helper_window(&app_for_main, host_port, &session, &helper, &name);
+        let _ = sent.send(result);
+    }).map_err(|e| format!("could not schedule the helper window: {e}"))?;
+    received.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "the helper window did not open on the UI thread in time".to_string())?
+}
+
+fn handle(
+    mut stream: TcpStream,
+    app: &AppHandle,
+    token: &str,
+    host_port: u16,
+    progress: &Arc<Mutex<Progress>>,
+    staged: &Arc<Mutex<Option<StagedUpdate>>>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let head = String::from_utf8_lossy(&buf).to_string();
+    let mut lines = head.lines();
+    let request = lines.next().unwrap_or_default().to_string();
+    let supplied = lines
+        .find_map(|l| l.strip_prefix("authorization: ").or_else(|| l.strip_prefix("Authorization: ")))
+        .map(|v| v.trim().trim_start_matches("Bearer ").to_string())
+        .unwrap_or_default();
+    if !same(&supplied, token) {
+        return respond(&mut stream, "401 Unauthorized", &serde_json::json!({ "error": "not allowed" }));
+    }
+    let mut parts = request.split_whitespace();
+    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    match (method, path) {
+        ("GET", "/app-update/check") => match tauri::async_runtime::block_on(check(app)) {
+            Ok(value) => respond(&mut stream, "200 OK", &value),
+            Err(e) => respond(&mut stream, "502 Bad Gateway", &serde_json::json!({ "error": e })),
+        },
+        ("POST", "/app-update/download") => {
+            {
+                let mut p = progress.lock().unwrap();
+                if p.state == "downloading" || p.state == "installing" {
+                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
+                }
+                if p.state == "staged" && staged.lock().unwrap().is_some() {
+                    return respond(&mut stream, "200 OK", &p.json());
+                }
+                *p = Progress { state: "downloading", ..Default::default() };
+            }
+            spawn_watched(progress, download_only(app.clone(), progress.clone(), staged.clone()));
+            respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
+        }
+        ("POST", "/app-update/apply") => {
+            let ready = {
+                let mut p = progress.lock().unwrap();
+                if p.state == "downloading" || p.state == "installing" {
+                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
+                }
+                let taken = staged.lock().unwrap().take();
+                if taken.is_none() {
+                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "No downloaded app update is staged." }));
+                }
+                p.state = "installing";
+                taken.unwrap()
+            };
+            let snap = progress.lock().unwrap().json();
+            respond(&mut stream, "202 Accepted", &snap);
+            tauri::async_runtime::spawn(apply_bytes(app.clone(), ready, progress.clone()));
+        }
+        ("POST", "/app-update/install") => {
+            {
+                let mut p = progress.lock().unwrap();
+                if p.state == "downloading" || p.state == "installing" {
+                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
+                }
+                *p = Progress { state: "downloading", ..Default::default() };
+            }
+            spawn_watched(progress, install(app.clone(), progress.clone(), staged.clone()));
+            respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
+        }
+        ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &progress.lock().unwrap().json()),
+        ("POST", p) if p.starts_with("/shell/helper?") => {
+            let session = crate::shell::query_value(p, "sessionId").unwrap_or_default();
+            let helper = crate::shell::query_value(p, "helperId").unwrap_or_default();
+            let name = crate::shell::clean_text(&crate::shell::query_value(p, "name").unwrap_or_default(), 80);
+            match open_helper_window_on_main_thread(app, host_port, &session, &helper, &name) {
+                Ok(()) => respond(&mut stream, "200 OK", &serde_json::json!({ "opened": true })),
+                Err(e) => respond(&mut stream, "400 Bad Request", &serde_json::json!({ "error": e })),
+            }
+        }
+        ("POST", p) if p.starts_with("/shell/title") => {
+            let title = crate::shell::clean_text(&crate::shell::query_value(p, "title").unwrap_or_default(), 120);
+            let updated = if !title.is_empty() {
+                tauri::Manager::get_webview_window(app, "main").map(|w| w.set_title(&title).is_ok()).unwrap_or(false)
+            } else {
+                false
+            };
+            respond(&mut stream, "200 OK", &serde_json::json!({ "updated": updated }))
+        }
+        ("POST", p) if p.starts_with("/shell/autostart") => {
+            let enabled = matches!(crate::shell::query_value(p, "enabled").as_deref(), Some("1") | Some("true"));
+            let updated = crate::shell::apply_autostart(enabled).is_ok();
+            respond(&mut stream, "200 OK", &serde_json::json!({ "updated": updated, "enabled": enabled }))
+        }
+        // The host asks for a desktop notification (an approval is waiting): title and body are in the query, bounded and cleaned here.
+        ("POST", p) if p.starts_with("/shell/notify") => {
+            let title = crate::shell::clean_text(&crate::shell::query_value(p, "title").unwrap_or_default(), 120);
+            let body = crate::shell::clean_text(&crate::shell::query_value(p, "body").unwrap_or_default(), 300);
+            #[cfg(not(target_os = "linux"))]
+            let shown = crate::shell::notify(app, &title, &body);
+            #[cfg(target_os = "linux")]
+            let shown = false;
+            respond(&mut stream, "200 OK", &serde_json::json!({ "shown": shown }))
+        }
+        _ => respond(&mut stream, "404 Not Found", &serde_json::json!({ "error": "unknown route" })),
+    }
+}
+
+const STALE_TEMP_UPDATE_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Sweep stale `strata-app-update-*` temporary installer folders older than `max_age`.
+pub(crate) fn sweep_stale_temp_updates(temp_dir: &Path, now: std::time::SystemTime, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else { return 0 };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !name_str.starts_with("strata-app-update-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if is_stale && std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Open the bridge on a free loopback port. Returns None if the listener cannot be bound (the app then simply has no
+/// in-app update; the Terminal's `strata update --app` still works).
+pub fn start(app: &AppHandle, token: String, host_port: u16) -> Option<Bridge> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let port = listener.local_addr().ok()?.port();
+    let progress = Arc::new(Mutex::new(Progress::default()));
+    let staged = Arc::new(Mutex::new(None));
+    let app = app.clone();
+    let secret = token.clone();
+    std::thread::spawn(move || {
+        let _ = sweep_stale_temp_updates(&std::env::temp_dir(), std::time::SystemTime::now(), STALE_TEMP_UPDATE_AGE);
+        for stream in listener.incoming().flatten() {
+            handle(stream, &app, &secret, host_port, &progress, &staged);
+        }
+    });
+    Some(Bridge { url: format!("http://127.0.0.1:{port}"), token })
+}
+
+/// The file that tells the next App Host why the installer could not be started (#10194).
+pub(crate) const FAILURE_FILE: &str = "app-update-failure.json";
+
+/// Windows' own words for the errors a refused installer start gives, in plain English with the number kept: "(Windows error 4551)". Anything else keeps the
+/// system's text. A person (and a bug report) gets the real reason, not only "the old version started again".
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn plain_os_reason(err: &std::io::Error) -> String {
+    let words = match err.raw_os_error() {
+        Some(4551) | Some(4552) | Some(1260) => Some("Windows blocked the installer under an application control policy (Smart App Control, App Control for Business or AppLocker)".to_string()),
+        Some(225) | Some(226) => Some("the installer was blocked by security software (Windows reported a virus or unwanted software)".to_string()),
+        Some(5) => Some("Windows denied access to the installer file".to_string()),
+        Some(740) => Some("the installer needs administrator rights".to_string()),
+        Some(193) | Some(216) => Some("the installer file is not a valid Windows program (it may be incomplete or damaged)".to_string()),
+        Some(2) | Some(3) => Some("the installer file could not be found (security software may have removed it)".to_string()),
+        Some(32) | Some(33) => Some("the installer file is in use by another program (a virus scanner may still be reading it)".to_string()),
+        _ => None,
+    };
+    match (words, err.raw_os_error()) {
+        (Some(w), Some(code)) => format!("{w} (Windows error {code})"),
+        (None, Some(code)) => format!("{err} (Windows error {code})"),
+        (_, None) => err.to_string(),
+    }
+}
+
+/// Write the reason an app update could not start its installer, for the next host (which reads it at start, says it in the update job and deletes it).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn write_failure_record(dir: &Path, from: &str, to: &str, reason: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let path = dir.join(FAILURE_FILE);
+    let body = serde_json::json!({ "from": from, "to": to, "reason": reason, "at": at });
+    std::fs::write(&path, body.to_string())?;
+    Ok(path)
+}
+
+/// Environment for the App Host: where the bridge is, which app version this is.
+#[allow(dead_code)]
+pub fn apply_env(cmd: &mut std::process::Command, app: &AppHandle, bridge: Option<&Bridge>) {
+    cmd.env("STRATA_APP_VERSION", app.package_info().version.to_string());
+    let failure = crate::desktoplog::data_dir().join(FAILURE_FILE);
+    if failure.is_file() {
+        cmd.env("STRATA_APP_UPDATE_FAILURE_FILE", &failure);
+    }
+    if let Some(bridge) = bridge {
+        cmd.env("STRATA_SHELL_BRIDGE", &bridge.url).env("STRATA_SHELL_TOKEN", &bridge.token);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_comparison_needs_every_byte() {
+        assert!(same("abc123", "abc123"));
+        assert!(!same("abc123", "abc124"));
+        assert!(!same("abc123", "abc12"));
+        assert!(!same("", "x"));
+    }
+
+    #[test]
+    fn progress_reports_idle_until_something_starts() {
+        let idle = Progress::default().json();
+        assert_eq!(idle["state"], "idle");
+        let p = Progress { state: "downloading", downloaded: 10, total: 100, version: Some("0.2.0".into()), error: None };
+        assert_eq!(p.json()["downloaded"], 10);
+        assert_eq!(p.json()["version"], "0.2.0");
+    }
+
+    #[test]
+    fn only_https_or_loopback_endpoints_may_override_the_configured_one() {
+        for (value, ok) in [
+            ("https://updates.example.com/latest.json", true),
+            ("http://127.0.0.1:19080/app/latest.json", true),
+            ("http://localhost:19080/latest.json", true),
+            ("http://example.com/latest.json", false),
+            ("file:///etc/passwd", false),
+        ] {
+            std::env::set_var(ENDPOINT_ENV, value);
+            assert_eq!(endpoint_override().is_some(), ok, "{value}");
+        }
+        std::env::remove_var(ENDPOINT_ENV);
+        assert!(endpoint_override().is_none());
+    }
+
+    #[test]
+    fn install_path_mismatch_normalizes_case_slashes_and_verbatim_prefix() {
+        assert!(!install_path_mismatch(
+            Some(Path::new(r"\\?\C:\Strata\App\")),
+            Some(Path::new(r#""c:/strata/app""#))
+        ));
+        assert!(install_path_mismatch(
+            Some(Path::new(r"C:\Strata\App")),
+            Some(Path::new(r"D:\Strata"))
+        ));
+        assert!(!install_path_mismatch(Some(Path::new(r"C:\Strata\App")), None));
+        assert!(!install_path_mismatch(None, Some(Path::new(r"D:\Strata"))));
+    }
+
+    #[test]
+    fn installer_cli_args_appends_unquoted_d_flag_for_safe_relocated_paths() {
+        let temp = Path::new(r"C:\Users\alice\AppData\Local\Temp");
+        let lad = Path::new(r"C:\Users\alice\AppData\Local");
+        let (base, d_arg) = installer_cli_args(Some(Path::new(r"C:\Strata\My App\")), Some(temp), Some(lad));
+        assert_eq!(base, vec!["/P", "/R", "/UPDATE"]);
+        assert_eq!(d_arg.as_deref(), Some(r"/D=C:\Strata\My App"));
+
+        // Temp folder, %LOCALAPPDATA%\Strata (user data), and paths with quotes are rejected.
+        assert_eq!(installer_cli_args(Some(Path::new(r"C:\Users\alice\AppData\Local\Temp\test")), Some(temp), Some(lad)).1, None);
+        assert_eq!(installer_cli_args(Some(Path::new(r"C:\Users\alice\AppData\Local\Strata")), Some(temp), Some(lad)).1, None);
+        assert_eq!(installer_cli_args(Some(Path::new(r#"C:\Bad"Dir"#)), Some(temp), Some(lad)).1, None);
+    }
+
+    #[test]
+    fn custom_profile_env_vars_detects_active_launcher_overrides() {
+        std::env::set_var("STRATA_MODELS_DIR", r"C:\Strata\Models");
+        let vars = custom_profile_env_vars();
+        assert!(vars.iter().any(|v| v == "STRATA_MODELS_DIR"), "{vars:?}");
+        std::env::remove_var("STRATA_MODELS_DIR");
+    }
+
+    #[test]
+    fn nsis_install_section_stops_own_processes_before_extract() {
+        let nsi = include_str!("../nsis/installer.nsi");
+        let install_start = nsi.find("Section Install").expect("Section Install missing");
+        let section = &nsi[install_start..];
+        let stop_at = section.find("!insertmacro StrataStopOwnProcesses \"$INSTDIR\"").expect("StrataStopOwnProcesses missing in Section Install");
+        let copy_at = section.find("File \"${MAINBINARYSRCPATH}\"").expect("MAINBINARYSRCPATH missing in Section Install");
+        assert!(stop_at < copy_at, "StrataStopOwnProcesses must run before extracting files");
+    }
+
+    #[test]
+    fn a_download_that_receives_nothing_for_the_limit_is_stalled_one_that_moves_is_not() {
+        let t0 = std::time::Instant::now();
+        let limit = Duration::from_secs(120);
+        let mut seen = (0u64, t0);
+        assert!(!download_stalled(&mut seen, 0, t0 + Duration::from_secs(119), limit), "just under the limit");
+        assert!(download_stalled(&mut seen, 0, t0 + Duration::from_secs(120), limit), "no byte at all for the limit");
+        // bytes arriving restart the clock, however long the whole download takes
+        let mut seen = (0u64, t0);
+        for step in 1..=10u64 {
+            assert!(!download_stalled(&mut seen, step * 1000, t0 + Duration::from_secs(step * 100), limit));
+        }
+        assert!(!download_stalled(&mut seen, 10_000, t0 + Duration::from_secs(1100), limit));
+        assert!(download_stalled(&mut seen, 10_000, t0 + Duration::from_secs(1120), limit), "stopped after moving");
+    }
+
+    #[test]
+    fn stale_temp_update_folders_are_swept_while_fresh_ones_stay() {
+        let root = std::env::temp_dir().join(format!("strata-updater-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stale = root.join("strata-app-update-0.2.20");
+        let fresh = root.join("strata-app-update-0.2.23");
+        let unrelated = root.join("other-folder");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        //Simulate `now` 25 hours in the future for `stale`, then test both thresholds.
+        let future = std::time::SystemTime::now() + Duration::from_secs(25 * 3600);
+        assert_eq!(sweep_stale_temp_updates(&root, std::time::SystemTime::now(), STALE_TEMP_UPDATE_AGE), 0);
+        assert!(stale.exists() && fresh.exists());
+        assert_eq!(sweep_stale_temp_updates(&root, future, STALE_TEMP_UPDATE_AGE), 2);
+        assert!(!stale.exists() && !fresh.exists() && unrelated.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // #10194: the installer could not be started (a user saw WinError 4551) and only "the old version started again" reached the person.
+    #[test]
+    fn a_refused_installer_start_says_why_with_the_windows_error_number() {
+        let blocked = plain_os_reason(&std::io::Error::from_raw_os_error(4551));
+        assert!(blocked.contains("application control policy") && blocked.contains("Smart App Control") && blocked.ends_with("(Windows error 4551)"), "{blocked}");
+        let bad = plain_os_reason(&std::io::Error::from_raw_os_error(193));
+        assert!(bad.contains("not a valid Windows program") && bad.ends_with("(Windows error 193)"), "{bad}");
+        let wrong_machine = plain_os_reason(&std::io::Error::from_raw_os_error(216));      // what a damaged "installer" gave on Windows 11 (strix, 12-18)
+        assert!(wrong_machine.contains("not a valid Windows program") && wrong_machine.ends_with("(Windows error 216)"), "{wrong_machine}");
+        assert!(plain_os_reason(&std::io::Error::from_raw_os_error(225)).contains("security software"));
+        assert!(plain_os_reason(&std::io::Error::from_raw_os_error(5)).contains("denied access"));
+        assert!(plain_os_reason(&std::io::Error::from_raw_os_error(740)).contains("administrator"));
+        assert!(plain_os_reason(&std::io::Error::from_raw_os_error(32)).contains("in use"));
+        // an error with no OS number keeps its own text; one we have no words for keeps the system's text and the number
+        assert_eq!(plain_os_reason(&std::io::Error::new(std::io::ErrorKind::Other, "boom")), "boom");
+        assert!(plain_os_reason(&std::io::Error::from_raw_os_error(1234)).ends_with("(Windows error 1234)"));
+    }
+
+    // The release build aborts on a panic (catch_unwind cannot help): the path and argument handling of the installer start must give an answer for any text.
+    #[test]
+    fn the_installer_target_and_arguments_never_panic_on_odd_paths() {
+        for odd in ["", "C", "C:", "C:\\", "c:/", "é:\\x", "日本語", "\\\\", "\\\\?\\", "\\\\?\\UNC\\", "\"", "C:\\a\"b", "C:\\line\nbreak", "ü", "\u{1F600}:\\x"] {
+            let _ = safe_installer_target_dir(Path::new(odd), Some(Path::new("C:\\Temp")), Some(Path::new("C:\\Users\\x\\AppData\\Local")));
+            let _ = installer_cli_args(Some(Path::new(odd)), None, None);
+            let _ = normalize_install_dir(odd);
+        }
+        assert_eq!(safe_installer_target_dir(Path::new("D:\\Apps\\Strata"), None, None).as_deref(), Some("D:\\Apps\\Strata"));
+        assert_eq!(safe_installer_target_dir(Path::new("D:/Apps/Strata/"), None, None).as_deref(), Some("D:/Apps/Strata"));
+        assert!(safe_installer_target_dir(Path::new("C"), None, None).is_none() || Path::new("C").is_absolute());
+    }
+
+    #[test]
+    fn the_progress_lock_is_taken_even_after_a_thread_panicked_while_holding_it() {
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let other = progress.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = other.lock().unwrap();
+            panic!("a thread dies holding the lock");
+        })
+        .join();
+        assert!(progress.is_poisoned());
+        lock_progress(&progress).state = "installing";
+        assert_eq!(lock_progress(&progress).state, "installing");
+    }
+
+    #[test]
+    fn the_failure_record_names_both_versions_and_the_reason_for_the_next_host() {
+        let root = std::env::temp_dir().join(format!("strata-updater-failure-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = write_failure_record(&root, "0.2.33", "0.2.34", "could not start the installer: blocked (Windows error 4551)").unwrap();
+        assert_eq!(path.file_name().unwrap(), FAILURE_FILE);
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((value["from"].as_str(), value["to"].as_str()), (Some("0.2.33"), Some("0.2.34")));
+        assert!(value["reason"].as_str().unwrap().contains("4551") && value["at"].as_u64().unwrap() > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

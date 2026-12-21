@@ -1,0 +1,387 @@
+1349:                                 PeerCtx* peer_p = nullptr, int peer_slots = 0,
+1369:        m.peer_vram_slots = (peer_p && peer_p->active()) ? std::min(peer_slots, avail_for_peer) : 0;
+1390:        if (m.peer_vram_slots > 0 && peer_p && peer_p->active()) {
+1391:            cudaSetDevice(peer_p->dev_id);
+1392:            m.d_peer_expert_pool = peer_p->dev_alloc<uint8_t>((size_t)m.peer_vram_slots * eb.total(), err);
+1493:        if (m.peer_vram_slots > 0 && peer_p && peer_p->active()) {
+1494:            cudaSetDevice(peer_p->dev_id);
+1909:                                      PeerCtx* peer_p = nullptr, int peer_slots = 0,
+1923:        m.peer_vram_slots = (peer_p && peer_p->active()) ? std::min(peer_slots, avail_for_peer) : 0;
+1943:        if (m.peer_vram_slots > 0 && peer_p && peer_p->active()) {
+1944:            cudaSetDevice(peer_p->dev_id);
+1945:            m.d_peer_expert_pool = peer_p->dev_alloc<uint8_t>((size_t)m.peer_vram_slots * m.eb.total(), err);
+2016:        if (m.peer_vram_slots > 0 && peer_p && peer_p->active()) {
+2017:            cudaSetDevice(peer_p->dev_id);
+2241:        int  peer_pkt_slot = -1;
+2352:        plan.peer_pkt_slot = -1;
+2390:                plan.peer_pkt_slot = pslot_pkt;
+2701:                if (plan.use_task_pkt && plan.peer_pkt_slot >= 0) {
+2702:                    cudaMemcpyAsync(peer.d_task_pkt + plan.peer_pkt_slot,
+2703:                                    peer.h_task_pkt + plan.peer_pkt_slot,
+2705:                    pp_w1 = peer.d_task_pkt[plan.peer_pkt_slot].w1_ptrs;
+2706:                    pp_s1 = peer.d_task_pkt[plan.peer_pkt_slot].s1_ptrs;
+2707:                    pp_w2 = peer.d_task_pkt[plan.peer_pkt_slot].w2_ptrs;
+2708:                    pp_s2 = peer.d_task_pkt[plan.peer_pkt_slot].s2_ptrs;
+2709:                    pp_tk = peer.d_task_pkt[plan.peer_pkt_slot].tok_idx;
+2710:                    pp_wt = peer.d_task_pkt[plan.peer_pkt_slot].weights;
+3065:    if (!impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
+3067:        Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
+3070:        for (const auto& bw : impl_->blocks) {
+3082:        if (any_new) Impl::write_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
+3084:    impl_->eprof_path.clear();
+3085:    impl_->eprof_counts.clear();
+3086:    for (auto& g : impl_->gpus) {
+3089:    for (auto& bw : impl_->blocks) {
+3091:            cudaSetDevice(impl_->gpus[(size_t)bw.gpu_slot].dev_id);
+3096:    if (impl_->mtp.moe.promo_ev) {
+3097:        cudaSetDevice(impl_->gpus[(size_t)impl_->mtp.gpu_slot].dev_id);
+3098:        cudaEventDestroy(impl_->mtp.moe.promo_ev);
+3099:        impl_->mtp.moe.promo_ev = nullptr;
+3101:    if (impl_->peer.active()) impl_->peer.free_all(impl_->gpus.empty() ? 0 : impl_->gpus[0].dev_id);
+3102:    for (auto& g : impl_->gpus) g.free_all();
+3103:    impl_->gpus.clear();
+3104:    impl_->blocks.clear();
+3105:    impl_->gdp_states.clear();
+3106:    impl_->dsa_caches.clear();
+3107:    impl_->mtp = MtpWeights{};
+3108:    impl_->tok_emb_raw.reset();
+3109:    impl_->tok_emb_f32_tmp.clear();
+3110:    if (impl_->h_emb_stage) { cudaFreeHost(impl_->h_emb_stage); impl_->h_emb_stage = nullptr; }
+3111:    if (impl_->h_streams_bridge) { cudaFreeHost(impl_->h_streams_bridge); impl_->h_streams_bridge = nullptr; }
+3112:    impl_->cpu_pool.reset();
+3113:    impl_->st.close();
+3114:    impl_->gguf.close();
+3115:    impl_->mtp_gguf.close();
+3116:    impl_->mmproj.unload();
+3117:    impl_->is_gguf = false;
+3118:    impl_->has_mtp_gguf = false;
+3119:    impl_->mtp_gguf_bpref.clear();
+3120:    impl_->checkpoints.clear();
+3121:    impl_->prefix_kv.clear();
+3187:        impl_->seg_graphs_on = opts.cuda_graph >= 0 ? opts.cuda_graph != 0 : (eg != nullptr && std::atoi(eg) != 0);
+3189:        if (impl_->seg_graphs_on) {
+3191:            impl_->seg_graphs_on = false;
+3194:        if (impl_->seg_graphs_on) std::fprintf(stderr, "[nc] --cuda-graph: GDP decode / verify segments run as CUDA graphs\n");
+3198:    impl_->is_gguf = NcGgufDir::is_gguf_path(opts.model_dir);
+3199:    if (impl_->is_gguf) {
+3200:        if (!impl_->gguf.open(opts.model_dir, err)) return false;
+3201:        if (!parse_nc_config_from_gguf(impl_->gguf, cfg_, err)) return false;
+3204:        if (!impl_->st.open(opts.model_dir, err)) return false;
+3212:            if (!impl_->mtp_gguf.open(opts.mtp_dir, err)) return false;
+3214:            if (impl_->mtp_gguf.has("mtp_layers.0.nextn.eh_proj.weight") || impl_->mtp_gguf.has("mtp_layers.0.attn_q.weight")) {
+3217:                const auto* bc = impl_->mtp_gguf.get_meta("nemochonk.block_count");
+3221:                    if (impl_->mtp_gguf.has(cand + ".nextn.eh_proj.weight")) bpref = cand;
+3226:                        if (impl_->mtp_gguf.has(cand + ".nextn.eh_proj.weight")) { bpref = cand; break; }
+3234:            impl_->has_mtp_gguf = true;
+3235:            impl_->mtp_gguf_bpref = bpref;
+3240:            cfg_.mtp_shortcut_moe = impl_->mtp_gguf.has(bpref + ".ffn_pre_exp_norm.weight");
+3242:            if (!impl_->st.open(opts.mtp_dir, err)) return false;
+3252:                cfg_.has_mtp = (impl_->st.find("mtp_linear.weight") != nullptr);
+3261:    impl_->eb.w1_packed = (size_t)cfg_.expert_hidden_dim * (size_t)(cfg_.expert_latent_dim / 2);
+3262:    impl_->eb.w1_scale  = (size_t)cfg_.expert_hidden_dim * (size_t)(cfg_.expert_latent_dim / 32);
+3263:    impl_->eb.w2_packed = (size_t)cfg_.expert_latent_dim * (size_t)(cfg_.expert_hidden_dim / 2);
+3264:    impl_->eb.w2_scale  = (size_t)cfg_.expert_latent_dim * (size_t)(cfg_.expert_hidden_dim / 32);
+3265:    impl_->eb.raw_w1    = impl_->eb.w1_packed;
+3266:    impl_->eb.raw_w2    = impl_->eb.w2_packed;
+3267:    impl_->max_eb_total = impl_->eb.total();
+3268:    impl_->gpu_buckets.resize((size_t)cfg_.num_experts);
+3269:    impl_->peer_buckets.resize((size_t)cfg_.num_experts);
+3270:    impl_->cpu_buckets.resize((size_t)cfg_.num_experts);
+3272:        impl_->peer_direct_signal = (opts.peer_direct_signal != 0);
+3275:        impl_->peer_direct_signal = (env_ds != nullptr && std::atoi(env_ds) != 0);
+3277:    impl_->taps_dumped = false;
+3278:    impl_->fp8_linear_count = 0;
+3279:    impl_->kquant_linear_count = 0;
+3280:    impl_->kquant_expert_count = 0;
+3281:    impl_->sk_expert_count = 0;
+3297:    impl_->gpus.resize((size_t)n_gpus);
+3300:        auto& g = impl_->gpus[(size_t)i];
+3318:    impl_->p2p_pair.assign((size_t)n_gpus, false);
+3322:        cudaDeviceCanAccessPeer(&can_ab, impl_->gpus[(size_t)(i - 1)].dev_id, impl_->gpus[(size_t)i].dev_id);
+3323:        cudaDeviceCanAccessPeer(&can_ba, impl_->gpus[(size_t)i].dev_id, impl_->gpus[(size_t)(i - 1)].dev_id);
+3325:            cudaSetDevice(impl_->gpus[(size_t)(i - 1)].dev_id);
+3326:            cudaError_t e0 = cudaDeviceEnablePeerAccess(impl_->gpus[(size_t)i].dev_id, 0);
+3327:            cudaSetDevice(impl_->gpus[(size_t)i].dev_id);
+3328:            cudaError_t e1 = cudaDeviceEnablePeerAccess(impl_->gpus[(size_t)(i - 1)].dev_id, 0);
+3331:                impl_->p2p_pair[(size_t)i] = true;
+3337:    impl_->p2p_ok = (n_gpus > 1 && p2p_links == n_gpus - 1);
+3360:        const int auto_split = (impl_->is_gguf && !(opts.load_mtp && cfg_.has_mtp)) ? 20 : 21;
+3393:                     impl_->is_gguf ? "native GGUF" : "Safetensors",
+3397:    if (impl_->is_gguf) {
+3398:        const GgufTensorInfo* te = impl_->gguf.find("token_embd.weight");
+3400:        impl_->tok_emb_qtype = te->qtype;
+3401:        if (impl_->tok_emb_qtype == NcQuantType::UNKNOWN) {
+3405:        impl_->tok_emb_row_bytes = nc_qtype_row_bytes(impl_->tok_emb_qtype, cfg_.dim);
+3406:        size_t nb = (size_t)cfg_.vocab_size * impl_->tok_emb_row_bytes;
+3407:        impl_->tok_emb_raw.reset(new uint8_t[nb]);
+3408:        if (!impl_->gguf.read_tensor("token_embd.weight", impl_->tok_emb_raw.get(), nb, err)) return false;
+3411:        impl_->tok_emb_qtype = NcQuantType::BF16;
+3412:        impl_->tok_emb_row_bytes = (size_t)cfg_.dim * 2;
+3413:        impl_->tok_emb_raw.reset(new uint8_t[emb_elems * 2]);
+3414:        if (!impl_->st.read_bf16("tok_embeddings.weight",
+3415:                                 reinterpret_cast<uint16_t*>(impl_->tok_emb_raw.get()), emb_elems, err)) return false;
+3436:        if (impl_->is_gguf) {
+3437:            for (const auto& kv : impl_->gguf.tensors()) model_bytes += (size_t)kv.second.nbytes;
+3439:            for (const auto& kv : impl_->st.tensors) model_bytes += kv.second.nbytes;
+3459:    NC_CUDA_CHECK(cudaMallocHost(&impl_->h_emb_stage, (size_t)Tmax * H * sizeof(uint16_t)));
+3460:    NC_CUDA_CHECK(cudaMallocHost(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
+3463:        auto& g = impl_->gpus[(size_t)gi];
+3532:        if (impl_->is_gguf) {
+3573:    impl_->blocks.resize((size_t)n_blocks);
+3574:    impl_->gdp_states.resize((size_t)cfg_.num_gdp_layers);
+3575:    impl_->dsa_caches.resize((size_t)cfg_.num_dsa_layers);
+3581:        auto& g = impl_->gpus[(size_t)gi];
+3586:        auto& bw = impl_->blocks[(size_t)b];
+3589:        if (impl_->is_gguf) {
+3591:            if (!impl_->gguf_upload_bf16(g, bpref + ".attn_norm.weight", H, bw.attn_norm, err)) return false;
+3592:            if (!impl_->gguf_load_wide_conn(g, bpref, "attn", R, bw.attn_conn, err)) return false;
+3595:                if (!impl_->gguf_load_gdp(g, bpref, cfg_, bw.gdp, err)) return false;
+3596:                auto& gs = impl_->gdp_states[(size_t)spec.gdp_idx];
+3608:                if (!impl_->gguf_load_dsa(g, bpref, cfg_, bw.dsa, err)) return false;
+3609:                auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
+3610:                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err)) return false;
+3614:                if (!impl_->gguf_upload_bf16(g, bpref + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
+3615:                if (!impl_->gguf_load_wide_conn(g, bpref, "ffn", R, bw.ffn_conn, err)) return false;
+3616:                if (!impl_->gguf_upload_linear(g, bpref + ".ffn_up.weight", cfg_.hidden_dim, H, bw.dense.w1, err)) return false;
+3617:                if (!impl_->gguf_upload_linear(g, bpref + ".ffn_down.weight", H, cfg_.hidden_dim, bw.dense.w2, err)) return false;
+3619:                if (!impl_->gguf_upload_bf16(g, bpref + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
+3620:                if (!impl_->gguf_load_wide_conn(g, bpref, "ffn", R, bw.ffn_conn, err)) return false;
+3621:                if (!impl_->gguf_load_moe_dense_only(g, bpref, cfg_, bw.moe, err, true)) return false;
+3622:                impl_->max_eb_total = std::max(impl_->max_eb_total, bw.moe.eb.total());
+3627:            if (!impl_->upload_bf16(g, mpref + ".attention_norm.weight", H, bw.attn_norm, err)) return false;
+3628:            if (!impl_->load_wide_conn(g, mpref + ".attention_connection", bw.attn_conn, err)) return false;
+3641:                if (!impl_->try_upload_linear_stacked(g, gdp_items, H, bw.gdp.w_fused_in, stacked, err)) return false;
+3644:                    if (!impl_->upload_linear(g, ap + ".wq.weight", cfg_.gdp_q_dim(), H, bw.gdp.wq, err)) return false;
+3645:                    if (!impl_->upload_linear(g, ap + ".wk.weight", cfg_.gdp_k_dim(), H, bw.gdp.wk, err)) return false;
+3646:                    if (!impl_->upload_linear(g, ap + ".wv.weight", cfg_.gdp_v_dim(), H, bw.gdp.wv, err)) return false;
+3647:                    if (!impl_->upload_linear(g, ap + ".wo_gate.weight", cfg_.gdp_o_dim(), H, bw.gdp.wo_gate, err)) return false;
+3648:                    if (!impl_->upload_linear(g, ap + ".w_decay.weight", cfg_.gdp_n_v_heads, H, bw.gdp.w_decay, err)) return false;
+3649:                    if (!impl_->upload_linear(g, ap + ".w_beta.weight", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, H, bw.gdp.w_beta, err)) return false;
+3651:                if (!impl_->upload_bf16(g, ap + ".q_conv1d.weight", (size_t)cfg_.gdp_q_dim() * 4, bw.gdp.q_conv1d, err)) return false;
+3652:                if (!impl_->upload_bf16(g, ap + ".k_conv1d.weight", (size_t)cfg_.gdp_k_dim() * 4, bw.gdp.k_conv1d, err)) return false;
+3653:                if (!impl_->upload_bf16(g, ap + ".v_conv1d.weight", (size_t)cfg_.gdp_v_dim() * 4, bw.gdp.v_conv1d, err)) return false;
+3654:                if (!impl_->upload_f32(g, ap + ".decay.A_log", cfg_.gdp_n_v_heads, bw.gdp.A_log, err)) return false;
+3655:                if (!impl_->upload_f32(g, ap + ".decay.dt_bias", cfg_.gdp_n_v_heads, bw.gdp.dt_bias, err)) return false;
+3656:                if (!impl_->upload_bf16(g, ap + ".o_norm.weight", cfg_.gdp_o_dim(), bw.gdp.o_norm, err)) return false;
+3657:                if (!impl_->upload_linear(g, ap + ".wo.weight", H, cfg_.gdp_o_dim(), bw.gdp.wo, err)) return false;
+3659:                auto& gs = impl_->gdp_states[(size_t)spec.gdp_idx];
+3671:                if (!impl_->load_dsa(g, mpref + ".attention", cfg_, bw.dsa, err)) return false;
+3672:                auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
+3673:                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err)) return false;
+3678:                if (!impl_->upload_bf16(g, fpref + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
+3679:                if (!impl_->load_wide_conn(g, fpref + ".ffn_connection", bw.ffn_conn, err)) return false;
+3680:                if (!impl_->upload_linear(g, fpref + ".ffn.ffn.w1.weight", cfg_.hidden_dim, H, bw.dense.w1, err)) return false;
+3681:                if (!impl_->upload_linear(g, fpref + ".ffn.ffn.w2.weight", H, cfg_.hidden_dim, bw.dense.w2, err)) return false;
+3684:                if (!impl_->upload_bf16(g, fpref + ".ffn_norm.weight", H, bw.ffn_norm, err)) return false;
+3685:                if (!impl_->load_wide_conn(g, fpref + ".ffn_connection", bw.ffn_conn, err)) return false;
+3686:                if (!impl_->load_moe_dense_only(g, fpref, cfg_, true, bw.moe, err)) return false;
+3687:                impl_->max_eb_total = std::max(impl_->max_eb_total, bw.moe.eb.total());
+3698:        auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
+3703:        if (impl_->is_gguf) {
+3704:            if (!impl_->gguf_upload_f32(gl, "hc_head_read.weight", (size_t)R, gl.d_readout_logit, err)) return false;
+3705:            if (!impl_->gguf_upload_bf16(gl, "output_norm.weight", (size_t)H, gl.d_final_norm_w, err)) return false;
+3706:            if (!impl_->gguf_upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err, false)) return false;
+3708:            if (!impl_->upload_f32(gl, "wide_residual_readout.read_logit", 3, gl.d_readout_logit, err)) return false;
+3709:            if (!impl_->upload_bf16(gl, "norm.weight", H, gl.d_final_norm_w, err)) return false;
+3710:            if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err, false)) return false;
+3722:        const bool use_gguf_mtp = impl_->has_mtp_gguf || embedded_mtp;
+3723:        if (opts.load_mtp && cfg_.has_mtp && (use_gguf_mtp || impl_->st.find("mtp_linear.weight"))) {
+3724:            auto& m = impl_->mtp;
+3727:                const NcGgufDir& msrc = impl_->has_mtp_gguf ? impl_->mtp_gguf : impl_->gguf;
+3728:                const std::string bp = impl_->has_mtp_gguf
+3729:                    ? impl_->mtp_gguf_bpref
+3731:                if (!impl_->gguf_upload_bf16(msrc, gl, bp + ".nextn.enorm.weight", H, m.norm_e, err)) return false;
+3732:                if (!impl_->gguf_upload_bf16(msrc, gl, bp + ".nextn.hnorm.weight", H, m.norm_h, err)) return false;
+3733:                if (!impl_->gguf_upload_linear(msrc, gl, bp + ".nextn.eh_proj.weight", H, 2 * H, m.linear, err)) return false;
+3734:                if (!impl_->gguf_upload_bf16(msrc, gl, bp + ".nextn.shared_head_norm.weight", H, m.final_norm, err)) return false;
+3735:                if (!impl_->gguf_upload_bf16(msrc, gl, bp + ".attn_norm.weight", H, m.attn_norm, err)) return false;
+3736:                if (!impl_->gguf_load_dsa(msrc, gl, bp, cfg_, m.dsa, err)) return false;
+3737:                if (!impl_->gguf_upload_bf16(msrc, gl, bp + ".ffn_norm.weight", H, m.ffn_norm, err)) return false;
+3738:                if (!impl_->gguf_load_moe_dense_only(msrc, gl, bp, cfg_, m.moe, err, false)) return false;
+3740:                if (!impl_->upload_bf16(gl, "mtp_norm_e.weight", H, m.norm_e, err)) return false;
+3741:                if (!impl_->upload_bf16(gl, "mtp_norm_h.weight", H, m.norm_h, err)) return false;
+3742:                if (!impl_->upload_linear(gl, "mtp_linear.weight", H, 2 * H, m.linear, err)) return false;
+3743:                if (!impl_->upload_bf16(gl, "mtp_norm.weight", H, m.final_norm, err)) return false;
+3744:                if (!impl_->upload_bf16(gl, "mtp_layers.0.attention_norm.weight", H, m.attn_norm, err)) return false;
+3745:                if (!impl_->load_dsa(gl, "mtp_layers.0.attention", cfg_, m.dsa, err)) return false;
+3746:                if (!impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err)) return false;
+3747:                if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
+3749:            if (!impl_->alloc_dsa_cache(gl, m.cache, cfg_, opts, err)) return false;
+3753:            impl_->max_eb_total = std::max(impl_->max_eb_total, m.moe.eb.total());
+3766:        auto& g = impl_->gpus[(size_t)gi];
+3814:        if (opts.promote_thresh > 0 && impl_->max_eb_total > 0) {
+3816:                NC_CUDA_CHECK(cudaMallocHost(&g.h_promo_ring[ri], impl_->max_eb_total));
+3825:        if (Tmax >= 32 && nc_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+3878:            const int cslots = std::clamp((int)((32ULL << 20) / impl_->max_eb_total), 4, 32);
+3882:                if (cudaMallocHost(&g.h_cold_stage[bi], (size_t)cslots * impl_->max_eb_total) != cudaSuccess ||
+3886:                    !(g.d_cold_stage[bi]  = g.dev_alloc<uint8_t>((size_t)cslots * impl_->max_eb_total, err)) ||
+3917:        auto& p = impl_->peer;
+3942:        if (impl_->is_gguf) {
+3971:        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[0].dev_id));
+3989:            if (impl_->blocks[(size_t)b].spec.ffn == FfnKind::MOE) sum_eb_all += impl_->blocks[(size_t)b].moe.eb.total();
+3991:        if (impl_->mtp.loaded) sum_eb_all += impl_->mtp.moe.eb.total();
+3998:        placement_.peer_direct_signal = impl_->peer_direct_signal;
+4001:    impl_->eprof_path = Impl::resolve_eprof_path(opts);
+4002:    placement_.eprof_loaded = Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, impl_->eprof_counts);
+4006:    int total_moe_exp = cfg_.num_moe_layers * cfg_.num_experts + (impl_->mtp.loaded ? cfg_.num_experts : 0);
+4007:    std::vector<int> blk_moe_idx(impl_->blocks.size(), -1);
+4010:        for (size_t b = 0; b < impl_->blocks.size(); ++b) {
+4011:            if (impl_->blocks[b].spec.ffn == FfnKind::MOE) blk_moe_idx[b] = mi++;
+4015:        auto& g = impl_->gpus[(size_t)gi];
+4022:            if (impl_->blocks[(size_t)b].spec.ffn == FfnKind::MOE) {
+4023:                gpu_moes.push_back({&impl_->blocks[(size_t)b].moe, blk_moe_idx[(size_t)b]});
+4026:        if (impl_->mtp.loaded && impl_->mtp.gpu_slot == gi) gpu_moes.push_back({&impl_->mtp.moe, -1});
+4070:                ? (impl_->eprof_counts.data() + (size_t)mi * cfg_.num_experts) : nullptr;
+4072:            PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
+4073:            int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
+4075:                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
+4076:                : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
+4096:        auto& g = impl_->gpus[(size_t)gi];
+4119:        for (auto& bw : impl_->blocks) {
+4148:    impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
+4151:        impl_->suffix_drafter = std::make_unique<strata::spec::SuffixDrafter>(
+4153:        impl_->suffix_drafter->configure_from_env();
+4154:        impl_->suffix_synced_len = 0;
+4157:        if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err)) return false;
+4158:        if (impl_->mmproj.config().projection_dim != cfg_.dim) {
+4159:            err = "mmproj projection_dim (" + std::to_string(impl_->mmproj.config().projection_dim) +
+4169:                     load_s, impl_->cpu_pool->num_threads(), active_mxfp4_cpu_isa(), strata::quant::sk::active_sk_isa(),
+4170:                     impl_->fp8_linear_count, impl_->kquant_linear_count, impl_->kquant_expert_count, impl_->sk_expert_count,
+4171:                     (int)impl_->p2p_ok, (int)opts.shortcut_overlap, opts.promote_thresh, (int)impl_->mtp.loaded,
+4174:            const auto& g = impl_->gpus[(size_t)gi];
+4185:        if (impl_->peer.active()) {
+4187:                         impl_->peer.dev_id, impl_->peer.dev_name.c_str(), impl_->peer.sm_version,
+4188:                         (int)impl_->peer_direct_signal, placement_.peer_expert_vram_gib,
+4203:    if (impl_->suffix_drafter) {
+4204:        impl_->suffix_drafter->reset();
+4205:        impl_->suffix_synced_len = 0;
+4207:    impl_->mtp_accept_ema = 0.70;
+4208:    impl_->mtp_eff_depth = opts_.mtp_depth;
+4209:    impl_->mtp_cooldown = 0;
+4210:    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+4211:        const auto& bw = impl_->blocks[(size_t)b];
+4212:        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+4215:            auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+4222:    if (impl_->mtp.loaded) impl_->mtp.pos = 0;
+4223:    impl_->shrink_kv_to_init(cfg_, opts_, stats_);
+4224:    for (auto& g : impl_->gpus) {
+4233:    if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
+4236:        if (t < 0 || impl_->prefix_kv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
+4238:    if (impl_->mtp.loaded && (impl_->mtp.pos < 0 || impl_->mtp.pos > (int)impl_->prefix_kv.mtp_kv_tokens.size())) {
+4244:    cp.mtp_pos = impl_->mtp.loaded ? impl_->mtp.pos : 0;
+4246:    if (impl_->mtp.loaded && cp.mtp_pos > 0) {
+4247:        cp.mtp_tokens.assign(impl_->prefix_kv.mtp_kv_tokens.begin(),
+4248:                             impl_->prefix_kv.mtp_kv_tokens.begin() + cp.mtp_pos);
+4257:    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+4258:        const auto& bw = impl_->blocks[(size_t)b];
+4260:        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+4262:        const auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+4274:    auto& gl = impl_->gpus.back();
+4280:    for (auto& g : impl_->gpus) {
+4285:    for (auto& existing : impl_->checkpoints) {
+4291:    if (impl_->checkpoints.size() >= Impl::kMaxCheckpoints) {
+4292:        impl_->checkpoints.erase(impl_->checkpoints.begin());
+4294:    impl_->checkpoints.push_back(std::move(cp));
+4309:        (int)impl_->prefix_kv.kv_tokens.size() >= cur_pos_ &&
+4310:        (!impl_->mtp.loaded || (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)impl_->prefix_kv.mtp_kv_tokens.size()))) {
+4315:                impl_->prefix_kv.kv_tokens[(size_t)i] != token_ids[i]) {
+4324:    const int best_idx = impl_->prefix_kv.find_best_checkpoint_idx(
+4325:        token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
+4326:    const Impl::PrefixCheckpoint* best = (best_idx >= 0) ? &impl_->checkpoints[(size_t)best_idx] : nullptr;
+4345:    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+4346:        const auto& bw = impl_->blocks[(size_t)b];
+4348:        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+4350:        auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+4358:    auto& gl = impl_->gpus.back();
+4363:    for (auto& g : impl_->gpus) {
+4369:    if (impl_->mtp.loaded) impl_->mtp.pos = best->mtp_pos;
+4371:    if (impl_->suffix_drafter) {
+4372:        impl_->suffix_drafter->reset();
+4373:        impl_->suffix_synced_len = 0;
+4375:    impl_->mtp_accept_ema = 0.70;
+4376:    impl_->mtp_eff_depth = opts_.mtp_depth;
+4377:    impl_->mtp_cooldown = 0;
+4398:    auto& gl = impl_->gpus.back();
+4512:    const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
+4516:        if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
+4520:        const int n_gpus = (int)impl_->gpus.size();
+4523:        impl_->prefix_kv.on_trunk_write(cur_pos_, token_ids ? (token_ids + done) : nullptr,
+4524:                                        chunk, impl_->checkpoints);
+4527:            impl_->stage_token_embeddings(token_ids + done, chunk, H, cfg_.vocab_size, impl_->h_emb_stage);
+4529:            std::memcpy(impl_->h_emb_stage, emb_bf16 + (size_t)done * H, (size_t)chunk * H * sizeof(uint16_t));
+4531:        auto& g0 = impl_->gpus[0];
+4533:        NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_emb_in, impl_->h_emb_stage,
+4558:            impl_->dump_bf16_as_f32_device(0, g0.d_emb_in, (size_t)chunk * H, opts_.dump_taps_dir + "/embed.bin");
+4562:            auto& g = impl_->gpus[(size_t)gi];
+4566:                auto& gprev = impl_->gpus[(size_t)(gi - 1)];
+4568:                if (impl_->p2p_pair[(size_t)gi]) {
+4576:                    NC_CUDA_CHECK(cudaMemcpy(impl_->h_streams_bridge, gprev.d_streams, sbytes, cudaMemcpyDeviceToHost));
+4578:                    NC_CUDA_CHECK(cudaMemcpyAsync(g.d_streams, impl_->h_streams_bridge, sbytes, cudaMemcpyHostToDevice, g.stream));
+4585:                auto& bw = impl_->blocks[(size_t)b];
+4590:                const bool dec_q8 = (chunk <= 6 && impl_->is_gguf);
+4599:                        impl_->queue_moe_router(g, bw.moe, cfg_, g.d_shortcut, chunk, sc_q8);
+4607:                        impl_->run_gdp_mixer(g, bw.gdp, impl_->gdp_states[(size_t)spec.gdp_idx],
+4610:                        impl_->run_dsa_mixer(g, bw.dsa, impl_->dsa_caches[(size_t)spec.dsa_idx],
+4635:                        impl_->queue_moe_shared(g, bw.moe, cfg_, g.d_ffn_in, g.d_shared_out, chunk, ffn_q8);
+4640:                if (impl_->seg_graphs_on && spec.mixer == MixerKind::GDP && chunk <= 6 && !do_dump) {
+4642:                                         ((uint64_t)(impl_->record_gdp_hist ? 1 : 0) << 24) | ((uint64_t)(dec_q8 ? 1 : 0) << 25);
+4643:                    if (spec.ffn == FfnKind::MOE) impl_->commit_moe_promotions(bw.moe);
+4644:                    if (!impl_->run_segment(g, key, pre_dispatch, err)) return false;
+4650:                    impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, chunk,
+4653:                    impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, stats_, moe_plan);
+4662:                    impl_->dump_f32_device(gi, g.d_streams, (size_t)chunk * R * H, fn);
+4669:        auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
+4671:        uint8_t* head_q8 = (chunk <= 6 && is_last_chunk && (!token_ids || !impl_->mtp.loaded) &&
+4679:        if (token_ids && impl_->mtp.loaded) {
+4680:            if ((done > 0 || had_prev) && impl_->mtp.pos < opts_.max_ctx) {
+4681:                impl_->run_mtp_step(gl, cfg_, token_ids[done], gl.d_saved_last_h,
+4685:                int mtp_batch = std::min(chunk - 1, opts_.max_ctx - impl_->mtp.pos);
+4687:                    impl_->run_mtp_batch(gl, cfg_, token_ids + done + 1, gl.d_final_h,
+4704:                impl_->dump_bf16_as_f32_device(n_gpus - 1, gl.d_final_h, (size_t)chunk * H,
+4706:                impl_->taps_dumped = true;
+4731:            } else if (!impl_->defer_final_sync) {
+4754:    const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
+4758:    if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
+4759:        req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
+4761:            if (++impl_->mtp_cooldown >= 16) {
+4762:                impl_->mtp_cooldown = 0;
+4767:    if ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
+4781:    auto& gl = impl_->gpus.back();
+4782:    auto& m = impl_->mtp;
+4791:        impl_->sync_suffix_and_append(active_tokens_, last_token);
+4794:        const int ln = impl_->suffix_drafter->propose(max_l, lbuf);
+4795:        const int min_accept_len = (impl_->mtp.loaded && depth >= 2) ? 2 : 1;
+4804:        if (!impl_->mtp.loaded || req_depth <= 0) {
+4818:        if (!impl_->ensure_kv_mapped(need_mtp_kv, cfg_, opts_, stats_, err)) return false;
+4825:            impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
+4839:    if (used_lookup && impl_->mtp.loaded) {
+4844:    impl_->record_gdp_hist = true;
+4851:    impl_->defer_final_sync = true;   // the lm_head + argmax below go on the same stream and end in one sync
+4853:    impl_->defer_final_sync = false;
+4854:    impl_->record_gdp_hist = false;
+4860:    const uint8_t* v_head_q8 = (Vlen <= 6 && impl_->is_gguf && nc_qtype_is_kquant(gl.output_w.qtype)) ? gl.d_act_q8 : nullptr;
+4889:        std::vector<float>& row = impl_->h_spec_logits;
+4907:        impl_->suffix_drafter->observe((int)draft_ids.size(), accepted);
+4917:            impl_->mtp_accept_ema = 0.80 * impl_->mtp_accept_ema + 0.20 * step_acc;
+4918:            if (impl_->mtp_accept_ema >= 0.65) {
+4919:                impl_->mtp_eff_depth = depth;
+4920:            } else if (impl_->mtp_accept_ema >= 0.45) {
+4921:                impl_->mtp_eff_depth = std::min(depth, 2);
+4922:            } else if (impl_->mtp_accept_ema >= 0.25) {
+4923:                impl_->mtp_eff_depth = 1;
+4925:                impl_->mtp_eff_depth = (stats_.cpu_expert_misses > 0) ? 0 : 1;
+4937:        for (int gi = 0; gi < (int)impl_->gpus.size(); ++gi) {
+4938:            auto& g = impl_->gpus[(size_t)gi];
+4942:                for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+4943:                    const auto& bw = impl_->blocks[(size_t)b];
+4945:                    auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+4971:        if (impl_->mtp.loaded) {
+4974:                    impl_->run_mtp_step(gl, cfg_, last_token, gl.d_mtp_x, nullptr,
+4979:                    impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, catchup, nullptr,
+4987:    } else if (impl_->mtp.loaded) {
+4992:                impl_->run_mtp_step(gl, cfg_, last_token, gl.d_mtp_x, nullptr,
+4997:                impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_final_h, catchup, nullptr,
+5003:                impl_->run_mtp_step(gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
+5012:    return impl_ && impl_->mmproj.is_loaded();
+5018:    return impl_->mmproj.encode_image_file(path, out_bf16, out_tokens, err);
+5024:    return impl_->mmproj.encode_image_url(url, out_bf16, out_tokens, err);
