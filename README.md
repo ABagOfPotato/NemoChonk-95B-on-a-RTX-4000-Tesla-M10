@@ -29,23 +29,20 @@ takes no VRAM from the expert farm.
 ## Results
 
 Benchmark: prefill 512 / 2048 tokens and 128-token decode, 2 reps each,
-medians, tok/s.  Same model, same engine build, same box.
-
-![Speed comparison](images/bench.png)
+medians, tok/s.  Same model, same engine build, same box.  Ranges are min-max
+across repeated runs.
 
 | Configuration | pp512 | pp2048 | tg128 |
 |---|---:|---:|---:|
 | RTX 4000 alone | 104.1 | 104.1 | 21.7 |
-| 4 x M10 + RTX 4000, 128K context | 179.4 | 192.0 | **51.1** |
-| 4 x M10 + RTX 4000, 256K context (host KV) | 186.9 | 198.5 | 49.2 |
-| 4 x M10 + K2200 + RTX 4000, 128K context | **194.1** | **235.1** | **53.2** |
+| 4 x M10 + RTX 4000 (whole-expert EP-4) | 181.7 | 204.8 | 49.2-50.4 |
+| + K2200 as a 5th expert rank (EP-5) | 194.1 | 235.1 | 52.8-53.5 |
+| + tuned stack (current best) | **365-388** | **462-464** | **51-54** |
 
-**Improvement over the RTX 4000 alone**: about **2.4x** decode throughput and
-**1.8-2.3x** prefill, with 96-97% of expert lookups served from VRAM and the
-host expert arena down to ~15 GiB.  The best configuration (extra K2200 expert
-GPU, EP-5) reaches 194.1 / 235.1 tok/s prefill and 53.2 tok/s decode, versus
-104.1 / 104.1 / 21.7 for the RTX 4000 alone.  The 256K host-KV mode costs ~4%
-decode and no prefill speed at these prompt lengths, for double the context.
+**Improvement over the RTX 4000 alone**: about **2.4x** decode and **~4x**
+long-prefill throughput.  At 8192-token prompts the tuned stack reaches
+**476.8 tok/s** (chunk sweep) and **491.4 tok/s** (`prefill-491.35` tag); the
+latest decode checkpoint is `decode-52.29`.
 
 For reference, splitting the same model over the 4 M10 dies alone (pipeline
 across the dies, no RTX) gives only ~31 tok/s prefill and ~8.9 tok/s decode -
@@ -54,11 +51,44 @@ the RTX 4000 doing the dense work is what makes the M10 farm pay off.
 MTP (speculative head) is optional: +3-4% decode at depth 2 (71-76% draft
 acceptance) but -8-9% prefill because the head takes expert VRAM.
 
+## Launch parameters for the current best scores
+
+Environment:
+
+```bash
+STRATA_NC_PIN_HOST_ARENA=1 STRATA_NC_FP16_TC=1 STRATA_NC_PREFETCH_OVERLAP=1 STRATA_NC_MXFP4_TUNE=1 STRATA_NC_MXFP4_INT8=1 STRATA_NC_ROUTE_PLAN=/mnt/nvme/tesla-m10-llm/results/route-hist-pp8192.csv
+```
+
+Command:
+
+```bash
+build/nemochonk/strata-nemochonk --model <gguf> --gpus 1 --peer-device 1,2,3,4 --peer-direct 1 --vram-experts-gb -1 --ctx 16384 --chunk 1024 --bench --pp 512,2048 --tg 128
+```
+
+Notes:
+
+- `--chunk 1024` is optimal (measured chunk sweep).
+- The route-plan CSV comes from `STRATA_NC_ROUTE_HIST=1` runs, which write the
+  per-layer/per-expert routing counts that `STRATA_NC_ROUTE_PLAN` reads back as
+  placement heat.
+- The decode promotion threshold defaults to 16 when a route plan is loaded
+  (3 without one; `--promote` overrides it).
+
+## Exactness
+
+`STRATA_NC_EXACT=1` disables the two non-bit-exact flags - `STRATA_NC_MXFP4_INT8`
+(q8 activations) and `STRATA_NC_FP16_TC` (accumulation order) - and keeps the
+exact-by-design optimizations (`STRATA_NC_MXFP4_TUNE`, `STRATA_NC_PREFETCH_OVERLAP`,
+`STRATA_NC_ROUTE_PLAN`).
+
+The engine is nondeterministic run-to-run at the EP-5 stack level.  All
+optimizations are opt-in: with no flags set, the default path is unchanged.
+
 ## What is in this repository
 
 ```
 patches/m10-peer-farm.patch     the M10 peer-farm changes on top of Strata v0.2.35
-configs/                       serve configs: M10+RTX 128k, M10+RTX 256k, RTX only
+configs/                       serve configs: EP-4/EP-5 at 128k and 256k host KV, RTX only
 tools/gpu-monitor.py           the monitoring web page (GPU/RAM/live requests + start/stop)
 tools/strata-ctl.sh            server launcher used by the monitor
 docs/PEER-FARM-PLAN.md         design notes: N-way peer farm, width split, host KV
@@ -78,4 +108,3 @@ See [BUILD.md](BUILD.md) for build and run instructions.
 The engine is Strata by Niko1221 and contributors (MIT).  This repository
 contains patches against upstream `v0.2.35` plus configuration and tooling; the
 model is Mistral 5 Nano NemoChonk by Mistral AI, quantized by Unsloth.
-

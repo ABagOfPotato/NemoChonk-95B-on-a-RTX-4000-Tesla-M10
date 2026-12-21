@@ -3,14 +3,17 @@
   "arch": "nemochonk",
   "cwd": "/mnt/nvme/tesla-m10-llm",
   "log": "/mnt/nvme/tesla-m10-llm/logs/strata-nemochonk-rtx.log",
-  "tokenizer": "/mnt/nvme/models/nemochonk-nano-95b/tokenizer",
+  "tokenizer": "/mnt/nvme/models/nemochonk-nano-95b/tokenizer-serve",
   "model_name": "nemochonk-compact",
   "backend": "cuda",
   "env": {
     "LD_LIBRARY_PATH": "/home/owner/maxwell-stack/cuda-12.6/lib64",
     "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
     "CUDA_VISIBLE_DEVICES": "GPU-a6d78529-caaf-75c5-fea3-83428bcdeacd",
-    "STRATA_NC_PIN_HOST_ARENA": "1"
+    "STRATA_NC_PIN_HOST_ARENA": "1",
+    "STRATA_NC_FP16_TC": "1",
+    "STRATA_NC_PREFETCH_OVERLAP": "1",
+    "STRATA_NC_MXFP4_TUNE": "1"
   },
   "args": [
     "--model",
@@ -30,6 +33,8 @@
     "--mtp-depth",
     "2",
     "--cpu-threads",
-    "12"
+    "12",
+    "--mmproj",
+    "/mnt/nvme/models/nemochonk-nano-95b/mmproj-Q8_0.gguf"
   ]
 }

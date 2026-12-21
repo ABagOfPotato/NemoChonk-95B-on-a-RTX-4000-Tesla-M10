@@ -99,11 +99,19 @@ Useful extras: `--bench --pp 512,2048 --tg 128` for the benchmark table,
 `--mtp 1 --mtp-gguf <mtp.gguf> --mtp-depth 2` for speculative decoding,
 `--port 8080` for the built-in OpenAI HTTP server.
 
+For long prompts `--chunk 1024` is the measured optimum.  Two more opt-in
+switches: `STRATA_NC_ROUTE_PLAN=<csv>` reads a routing histogram written by
+`STRATA_NC_ROUTE_HIST=1` runs (the decode promote threshold then defaults to
+16), and `STRATA_NC_EXACT=1` disables the two non-bit-exact flags
+(`STRATA_NC_MXFP4_INT8`, `STRATA_NC_FP16_TC`) while keeping the exact-by-design
+ones.
+
 ## 6. Serve with the wrapper and monitor
 
 `configs/` has ready serve configs (adjust the paths, UUIDs and ports):
 `serve-nemochonk-ep4.json` (128K), `serve-nemochonk-ep4-256k.json` (256K host
-KV), `serve-nemochonk-rtx.json` (RTX only).
+KV), `serve-nemochonk-ep5.json` (EP-5 128K), `serve-nemochonk-ep5-256k.json`
+(EP-5 256K host KV), `serve-nemochonk-rtx.json` (RTX only).
 
 ```bash
 PYTHONPATH=terminal nohup $VENV/bin/python -m serve.server \
