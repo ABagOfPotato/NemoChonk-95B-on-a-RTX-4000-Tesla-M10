@@ -39,6 +39,8 @@ across repeated runs.
 | + K2200 as a 5th expert rank (EP-5) | 194.1 | 235.1 | 52.8-53.5 |
 | + tuned stack (current best) | **365-388** | **462-464** | **51-54** |
 
+Power limits for the tuned-stack rows: the Tesla M10s ran at **37 W** and the Quadro RTX 4000 at **100 W** (Quadro K2200 30 W); the earlier EP-4/EP-5 rows were measured at the original 37 W / 125 W limits.
+
 **Improvement over the RTX 4000 alone**: about **2.4x** decode and **~4x**
 long-prefill throughput.  At 8192-token prompts the tuned stack reaches
 **476.8 tok/s** (chunk sweep) and **491.4 tok/s** (`prefill-491.35` tag); the
