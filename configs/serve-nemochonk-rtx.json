@@ -13,7 +13,11 @@
     "STRATA_NC_PIN_HOST_ARENA": "1",
     "STRATA_NC_FP16_TC": "1",
     "STRATA_NC_PREFETCH_OVERLAP": "1",
-    "STRATA_NC_MXFP4_TUNE": "1"
+    "STRATA_NC_MXFP4_TUNE": "1",
+    "STRATA_NC_IDX_TC75": "1",
+    "STRATA_NC_TOPK_FUSED": "1",
+    "STRATA_NC_KV_OVERLAP": "1",
+    "STRATA_NC_KV_LOOKAHEAD": "1"
   },
   "args": [
     "--model",
@@ -35,6 +39,8 @@
     "--cpu-threads",
     "12",
     "--mmproj",
-    "/mnt/nvme/models/nemochonk-nano-95b/mmproj-Q8_0.gguf"
+    "/mnt/nvme/models/nemochonk-nano-95b/mmproj-Q8_0.gguf",
+    "--vram-reserve-gb",
+    "0.2"
   ]
 }

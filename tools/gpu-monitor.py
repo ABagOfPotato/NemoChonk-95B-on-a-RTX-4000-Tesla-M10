@@ -72,14 +72,14 @@ HTML = """<!doctype html>
 <div class="toolbar">
  <div class="tbrow">
   <span id="dot" class="dot"></span><span id="srvstate">checking...</span>
-  <select id="preset" class="sel"><option value="solo">solo (RTX 4000)</option><option value="helper">helper (M10)</option></select>
+  <select id="preset" class="sel"><option value="b">b (default, prefill 2048)</option><option value="b1m">b (1M ctx)</option><option value="c">c (+BF16_TC, CPU heavy)</option><option value="solo">solo (RTX 4000 only)</option><option value="helper">helper (M10, legacy)</option></select>
   <button id="presetstart" class="btn" onclick="ctl('start')">Start</button>
   <button class="btn" onclick="ctl('stop')">Stop</button>
  </div>
  <div class="tbrow">
   <span id="ncdot" class="dot"></span><span id="ncstate">checking...</span>
   <span class="tblabel">Mistral 5 Nano</span>
-  <select id="ncpreset" class="sel"><option value="nc-ep4-128k">M10+RTX 128k</option><option value="nc-ep4-256k">M10+RTX 256k</option><option value="nc-rtx">RTX 4000 only</option></select>
+  <select id="ncpreset" class="sel"><option value="nc-ep5">M10+K2200+RTX 128k</option><option value="nc-ep5-256k">M10+K2200+RTX 256k</option><option value="nc-ep4-128k">M10+RTX 128k</option><option value="nc-ep4-256k">M10+RTX 256k</option><option value="nc-ep4-512k">M10+RTX 512k</option><option value="nc-rtx">RTX 4000 only</option></select>
   <button id="ncpresetstart" class="btn" onclick="ncctl('start')">Start</button>
   <button class="btn" onclick="ncctl('stop')">Stop</button>
  </div>
@@ -128,10 +128,14 @@ function liveText(label, text) {
 function liveRows(L, nc) {
   let rows = [];
   if (L.prefill) {
-    const r = L.prefill.done / L.prefill.total;
-    rows.push(liveRow('prefill', r,
-      `${(100*r).toFixed(0).padStart(3)}%  ${fmt(L.prefill.done)}/${fmt(L.prefill.total)}`,
-      `${L.prefill.tps.toFixed(0)} tok/s`));
+    if (L.prefill.indeterminate) {
+      rows.push(liveText('prefill', `${fmt(L.prefill.done)} tok · ${L.prefill.secs} s · avg ${L.prefill.tps.toFixed(0)} tok/s`));
+    } else {
+      const r = L.prefill.done / L.prefill.total;
+      rows.push(liveRow('prefill', r,
+        `${(100*r).toFixed(0).padStart(3)}%  ${fmt(L.prefill.done)}/${fmt(L.prefill.total)}`,
+        `${L.prefill.tps.toFixed(0)} tok/s`));
+    }
   }
   if (nc && L.phase) {
     const r = L.phase.max ? L.phase.done / L.phase.max : 0;
@@ -323,11 +327,12 @@ def _helper_running():
     return False
 
 
-NC_UNITS = ("nc-rtx", "nc-ep4-128k", "nc-ep4-256k", "nc-m10", "nc-peer")
-ALL_UNITS = ("solo", "helper") + NC_UNITS
+NC_UNITS = ("nc-ep5", "nc-ep5-256k", "nc-rtx", "nc-ep4-128k", "nc-ep4-256k", "nc-ep4-512k", "nc-m10", "nc-peer")
+ALL_UNITS = ("b", "b1m", "c", "solo", "helper") + NC_UNITS
 # What each preset occupies, so two servers are only kept apart when they really share cards.
-UNIT_GPUS = {"solo": {"rtx"}, "helper": {"rtx", "m10"}, "nc-rtx": {"rtx"}, "nc-ep4-128k": {"rtx", "m10"},
-             "nc-ep4-256k": {"rtx", "m10"}, "nc-m10": {"m10"}, "nc-peer": {"rtx", "m10"}}
+UNIT_GPUS = {"b": {"rtx", "m10"}, "b1m": {"rtx", "m10"}, "c": {"rtx", "m10"}, "solo": {"rtx"}, "helper": {"rtx", "m10"},
+             "nc-rtx": {"rtx"}, "nc-ep4-128k": {"rtx", "m10"},
+             "nc-ep4-256k": {"rtx", "m10"}, "nc-ep4-512k": {"rtx", "m10"}, "nc-ep5": {"rtx", "m10"}, "nc-ep5-256k": {"rtx", "m10"}, "nc-m10": {"m10"}, "nc-peer": {"rtx", "m10"}}
 
 
 def _active_units():
@@ -344,11 +349,11 @@ def _active_units():
 
 def _stop_conflicts(target):
     # one mode per group (Qwen / NemoChonk), and nothing that shares a card with the target
-    grp = "qwen" if target in ("solo", "helper") else "nc"
+    grp = "qwen" if target in ("b", "b1m", "c", "solo", "helper") else "nc"
     for u in _active_units():
         if u == target:
             continue
-        same = (("qwen" if u in ("solo", "helper") else "nc") == grp)
+        same = (("qwen" if u in ("b", "b1m", "c", "solo", "helper") else "nc") == grp)
         if same or (UNIT_GPUS[u] & UNIT_GPUS[target]):
             subprocess.run(["sudo", "-n", "systemctl", "stop", f"strata-control@{u}.service"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -363,7 +368,7 @@ def _nc_mode():
             continue
         if out == "active":
             return {"nc-m10": "4 x M10", "nc-peer": "RTX + M10 peer", "nc-rtx": "RTX only",
-                    "nc-ep4-128k": "M10+RTX 128k", "nc-ep4-256k": "M10+RTX 256k"}[u]
+                    "nc-ep4-128k": "M10+RTX 128k", "nc-ep4-256k": "M10+RTX 256k", "nc-ep4-512k": "M10+RTX 512k", "nc-ep5": "M10+K2200+RTX 128k", "nc-ep5-256k": "M10+K2200+RTX 256k"}[u]
     return ""
 
 
@@ -406,12 +411,13 @@ def _tail(path, nbytes=20000):
         return ""
 
 
-RE_PREFILL = re.compile(r"reading the prompt:\s*([\d,]+) of ([\d,]+) tokens,\s*(\d+) s so far")
+RE_PREFILL = re.compile(r"reading the prompt:\s*([\d,]+)(?: of ([\d,]+))? tokens,\s*(\d+) s so far")
 RE_DONE = re.compile(r"(?:^|\n)[^\n]*?(prefill|decode)\s+(\d+) tokens in ([\d.]+) ms\s*->\s*([\d.]+) tok/s")
 RE_SERVE_DONE = re.compile(
     r"\[strata\] done:\s*([\d,]+) tokens in ([\d.]+) s \(([\d.]+) tok/s\) \(([^)]*)\), expert cache ([\d.]+)% hit")
 RE_DRAFT = re.compile(r"\[strata\] drafting: (.+)")
 RE_NC_PHASE = re.compile(r"\[strata\] (thinking|answering):\s*([\d,]+) of (?:budget )?([\d,]+)(?: \(max [\d,]+\))? tokens,\s*([\d.]+) tok/s,\s*(\d+) s")
+RE_ENGINE_START = re.compile(r"engine started:|Loading Mistral|\[strata\].* engine started")
 
 
 def _newest(pattern, exclude=""):
@@ -427,7 +433,7 @@ def _live():
         pass
     if m:
         done = int(m.group(1).replace(",", ""))
-        total = int(m.group(2).replace(",", ""))
+        total = int(m.group(2).replace(",", "")) if m.group(2) else done
         secs = max(1, int(m.group(3)))
         live["prefill"] = {"done": done, "total": total, "tps": done / secs}
 
@@ -459,6 +465,15 @@ def _live():
     return live
 
 
+def _current_run(txt):
+    # only lines from the current server instance: everything before the last
+    # engine-start marker is a leftover from a previous run
+    start = 0
+    for sm in RE_ENGINE_START.finditer(txt):
+        start = sm.end()
+    return txt[start:]
+
+
 def _live_nc():
     # the NemoChonk wrapper (serve-server-nc-*.log): same done lines plus thinking/answering progress
     live = {}
@@ -466,18 +481,35 @@ def _live_nc():
     if not path:
         return live
     txt = _tail(path, 60000)
+    cur = _current_run(txt)
     m = None
-    for m in RE_PREFILL.finditer(txt):
+    for m in RE_PREFILL.finditer(cur):
         pass
-    if m:
+    last_done = None
+    for last_done in RE_SERVE_DONE.finditer(cur):
+        pass
+    if m and (last_done is None or m.end() > last_done.start()):  # a finished request clears the stale bar
         done = int(m.group(1).replace(",", ""))
-        total = int(m.group(2).replace(",", ""))
-        secs = max(1, int(m.group(3)))
-        live["prefill"] = {"done": done, "total": total, "tps": done / secs}
+        secs = int(m.group(3))
+        if m.group(2):
+            total = int(m.group(2).replace(",", ""))
+            live["prefill"] = {"done": done, "total": total, "tps": done / max(1, secs)}
+        else:
+            # no total: no percentage is possible, show an indeterminate row
+            live["prefill"] = {"done": done, "secs": secs, "tps": done / max(1, secs),
+                               "indeterminate": True}
+    # a request that died without a done line must not leave a frozen bar behind:
+    # progress lines are written every ~10 s, so a log untouched for 2 min is idle
+    try:
+        fresh = (time.time() - os.path.getmtime(path)) < 120
+    except OSError:
+        fresh = False
+    if not fresh:
+        live.pop("prefill", None)
     ph = None
-    for ph in RE_NC_PHASE.finditer(txt):
+    for ph in RE_NC_PHASE.finditer(cur):
         pass
-    if ph:
+    if ph and fresh:
         live["phase"] = {"kind": ph.group(1), "done": int(ph.group(2).replace(",", "")),
                          "max": int(ph.group(3).replace(",", "")), "tps": float(ph.group(4)),
                          "secs": int(ph.group(5))}
@@ -646,19 +678,22 @@ class Handler(BaseHTTPRequestHandler):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self._send(b'{"ok":true}')
         elif self.path.startswith("/server-start"):
-            preset = "helper"
+            preset = "b"
             if "preset=" in self.path:
                 preset = self.path.split("preset=")[1].split("&")[0]
-            if preset not in ("solo", "helper"):
-                preset = "helper"
+            if preset not in ("b", "b1m", "c", "solo", "helper"):
+                preset = "b"
             _stop_conflicts(preset)
             subprocess.run(["sudo", "-n", "systemctl", "start", f"strata-control@{preset}.service"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self._send(b'{"ok":true}')
         elif self.path == "/server-stop":
-            for p in ("solo", "helper"):
-                subprocess.run(["sudo", "-n", "systemctl", "stop", f"strata-control@{p}.service"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # Stop everything, including engines started outside the strata-control@
+            # units: strata-stop.service runs "strata-ctl.sh stop-all".
+            subprocess.run(["sudo", "-n", "systemctl", "reset-failed", "strata-stop.service"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["sudo", "-n", "systemctl", "start", "strata-stop.service"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self._send(b'{"ok":true}')
         elif self.path.startswith("/nc-start"):
             preset = "nc-m10"
@@ -684,5 +719,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+
 
 

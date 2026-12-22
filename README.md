@@ -28,53 +28,42 @@ takes no VRAM from the expert farm.
 
 ## Results
 
-Benchmark: prefill 512 / 2048 tokens and 128-token decode, 2 reps each,
-medians, tok/s.  Same model, same engine build, same box.  Ranges are min-max
-across repeated runs.
-
 | Configuration | pp512 | pp2048 | tg128 |
 |---|---:|---:|---:|
 | RTX 4000 alone | 104.1 | 104.1 | 21.7 |
-| 4 x M10 + RTX 4000 (whole-expert EP-4) | 181.7 | 204.8 | 49.2-50.4 |
-| + K2200 as a 5th expert rank (EP-5) | 194.1 | 235.1 | 52.8-53.5 |
-| + tuned stack (current best) | **365-388** | **462-464** | **51-54** |
+| 4 x M10 + RTX 4000 (EP-4, 128K) | 181.7 | 204.8 | 49.2-50.4 |
+| + K2200 as 5th expert rank (EP-5, 16K) | 408.8 | 551.0 | 54.6 / 53.5 |
+| EP-5, 128K context | 357.0 | 459.6 | 54.1 / 53.1 |
+| EP-5, 256K context (host KV) | 373.5 | 521.7 | 54.0 / 50.8 |
 
-Power limits for the tuned-stack rows: the Tesla M10s ran at **37 W** and the Quadro RTX 4000 at **100 W** (Quadro K2200 30 W); the earlier EP-4/EP-5 rows were measured at the original 37 W / 125 W limits.
+These are at M10s 37 W / RTX 4000 100 W / K2200 30 W; chunk 1024; long-context
+optimizations (sm_75 indexer, fused top-k, KV gather overlap) add
++4.5% / +7.7% / +17% prefill at 8K / 32K / 87K prompts.  Best tag
+`prefill-551-decode-54`.
 
-**Improvement over the RTX 4000 alone**: about **2.4x** decode and **~4x**
-long-prefill throughput.  At 8192-token prompts the tuned stack reaches
-**476.8 tok/s** (chunk sweep) and **491.4 tok/s** (`prefill-491.35` tag); the
-latest decode checkpoint is `decode-52.29`.
-
-For reference, splitting the same model over the 4 M10 dies alone (pipeline
-across the dies, no RTX) gives only ~31 tok/s prefill and ~8.9 tok/s decode -
-the RTX 4000 doing the dense work is what makes the M10 farm pay off.
-
-MTP (speculative head) is optional: +3-4% decode at depth 2 (71-76% draft
-acceptance) but -8-9% prefill because the head takes expert VRAM.
-
-## Launch parameters for the current best scores
+## Launch commands
 
 Environment:
 
 ```bash
-STRATA_NC_PIN_HOST_ARENA=1 STRATA_NC_FP16_TC=1 STRATA_NC_PREFETCH_OVERLAP=1 STRATA_NC_MXFP4_TUNE=1 STRATA_NC_MXFP4_INT8=1 STRATA_NC_ROUTE_PLAN=/mnt/nvme/tesla-m10-llm/results/route-hist-pp8192.csv
+STRATA_NC_PIN_HOST_ARENA=1 STRATA_NC_FP16_TC=1 STRATA_NC_PREFETCH_OVERLAP=1 STRATA_NC_MXFP4_TUNE=1 STRATA_NC_MXFP4_INT8=1 STRATA_NC_ROUTE_PLAN=<route-hist.csv> STRATA_NC_IDX_TC75=1 STRATA_NC_TOPK_FUSED=1 STRATA_NC_KV_OVERLAP=1 STRATA_NC_KV_LOOKAHEAD=1
 ```
 
-Command:
+Fastest (K2200 as expert, vision off):
 
 ```bash
-build/nemochonk/strata-nemochonk --model <gguf> --gpus 1 --peer-device 1,2,3,4 --peer-direct 1 --vram-experts-gb -1 --ctx 16384 --chunk 1024 --bench --pp 512,2048 --tg 128
+build/nemochonk/strata-nemochonk --model <gguf> --gpus 1 --peer-device 1,2,3,4,5 --peer-direct 1 --vram-experts-gb -1 --ctx 16384 --chunk 1024 --bench --pp 512,2048 --tg 128
 ```
 
-Notes:
+With vision on the K2200:
 
-- `--chunk 1024` is optimal (measured chunk sweep).
-- The route-plan CSV comes from `STRATA_NC_ROUTE_HIST=1` runs, which write the
-  per-layer/per-expert routing counts that `STRATA_NC_ROUTE_PLAN` reads back as
-  placement heat.
-- The decode promotion threshold defaults to 16 when a route plan is loaded
-  (3 without one; `--promote` overrides it).
+```bash
+build/nemochonk/strata-nemochonk --model <gguf> --gpus 1 --peer-device 1,2,3,4 --peer-direct 1 --vram-experts-gb -1 --ctx 16384 --chunk 1024 --bench --pp 512,2048 --tg 128 --mmproj mmproj-Q8_0.gguf --mmproj-device 5
+```
+
+For 256K / 512K context add `--kv-host 1` and `--ctx 262144` / `--ctx 524288`.
+
+`STRATA_NC_EXACT=1` selects the exact (non-lossy) path.
 
 ## Exactness
 
@@ -90,7 +79,11 @@ optimizations are opt-in: with no flags set, the default path is unchanged.
 
 ```
 patches/m10-peer-farm.patch     the M10 peer-farm changes on top of Strata v0.2.35
-configs/                       serve configs: EP-4/EP-5 at 128k and 256k host KV, RTX only
+                               - N-way peer farm, width split (opt-in), host KV
+                               - FP16-TC / int8 MXFP4 paths for Maxwell/Turing
+                               - libmtmd CPU vision helper, C++ cross-platform monitor
+configs/                       serve configs: EP-4 / EP-5 at 128K, 256K and 512K
+                               (host KV), RTX only, plus Qwen4 (1M)
 tools/gpu-monitor.py           the monitoring web page (GPU/RAM/live requests + start/stop)
 tools/strata-ctl.sh            server launcher used by the monitor
 docs/PEER-FARM-PLAN.md         design notes: N-way peer farm, width split, host KV
