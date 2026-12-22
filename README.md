@@ -36,6 +36,14 @@ takes no VRAM from the expert farm.
 | EP-5, 128K context | 357.0 | 459.6 | 54.1 / 53.1 |
 | EP-5, 256K context (host KV) | 373.5 | 521.7 | 54.0 / 50.8 |
 
+Tuned EP-4 (4 x M10 + RTX 4000) at longer prompts, where the tuning shows:
+
+| Tuned EP-4 | Value |
+|---|---:|
+| 8192-token prefill | 491.4 tok/s (`prefill-491.35`) |
+| 16384-token prefill | 468.5 tok/s |
+| decode | 52.3 tok/s (`decode-52.29`) |
+
 These are at M10s 37 W / RTX 4000 100 W / K2200 30 W; chunk 1024; long-context
 optimizations (sm_75 indexer, fused top-k, KV gather overlap) add
 +4.5% / +7.7% / +17% prefill at 8K / 32K / 87K prompts.  Best tag
